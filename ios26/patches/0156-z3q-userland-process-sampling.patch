@@ -1,0 +1,31 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -643,6 +643,7 @@
+     devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0440, "ufsroot0");
+     devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0440, "rufsroot0");
+     su.ready = true;
++    sweet_sample_start(); /* Optional process sampler, as on the native path. */
+     printf("Z3Q UFS: darwin via loader, %s, no native controller takeover\n",
+         su.writable ? "28 GiB bounded writes with readback" : "read-only");
+     return 0;
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -70,11 +70,16 @@
+ 	if (sweet_sample_names[0] == '-') {
+ 		return;
+ 	}
+-	(void)tsleep(&chan, PZERO, "sweetsmp", 90 * hz);
++	unsigned delay = 90, period = 120;
++	PE_parse_boot_argn("sweetsample_delay", &delay, sizeof(delay));
++	PE_parse_boot_argn("sweetsample_period", &period, sizeof(period));
++	if (delay < 1 || delay > 600) delay = 90;
++	if (period < 1 || period > 600) period = 120;
++	(void)tsleep(&chan, PZERO, "sweetsmp", delay * hz);
+ 	for (int i = 0; i < 40; i++) {
+ 		printf("SMP --- sample %d\n", i);
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+-		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
++		(void)tsleep(&chan, PZERO, "sweetsmp", period * hz);
+ 	}
+ }
+ 

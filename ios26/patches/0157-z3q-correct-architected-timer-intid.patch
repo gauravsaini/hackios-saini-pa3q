@@ -1,0 +1,19 @@
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -44,11 +44,12 @@
+ #endif /* ! ASSEMBLER */
+ 
+ /*
+- * Qualcomm numbers the architected timer PPIs 1/2/3/0 (secure phys, phys,
+- * virt, hyp) instead of the usual 13/14/11/10: the virtual timer XNU uses
+- * (CNTV) is INTID 16 + 3 = 19.
++ * S20 Ultra SM8250 FDT uses timer PPIs 13/14/11/12 (secure physical,
++ * non-secure physical, virtual, hypervisor): CNTV is INTID 16 + 11 = 27.
++ * SM8150's nonstandard PPI3 (INTID19) must not be used on this board.
++ * The /arm-io/gic virtual-timer-intid property can override this default.
+  */
+-#define SWEET_VTIMER_INTID        19
++#define SWEET_VTIMER_INTID        27
+ #define SWEET_IPI_SGI             1       // SGI used for cross-CPU signals
+ 
+ /*

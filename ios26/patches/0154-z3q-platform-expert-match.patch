@@ -1,0 +1,11 @@
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -38,7 +38,7 @@
+     "   {"
+     "     'IOClass'         = SweetPlatformExpert;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+-    "     'IOPropertyMatch' = { 'z3q-platform' = 'samsung,z3q'; };"
++    "     'IONameMatch'     = 'D421AP';"
+     "     'IOProbeScore'    = 10000:32;"
+     "   },"
+     "   {"

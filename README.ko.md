@@ -16,6 +16,10 @@ hackios-xnu-kernel과 [hackios-xnu-userland](https://github.com/oosexgang/hackio
 > 필요한 부분만 꺼낸다. 이 프로젝트는 독립적인 연구 프로젝트이며 Apple Inc.와 관계가 없고, Apple의 허가나 보증을 받지 않았다.
 > iOS, iPhone, Apple은 Apple Inc.의 상표다.
 
+## iOS 26 업데이트 (2026-11-25)
+
+[iOS 26 소스·빌드 방법·검증 상태](ios26/README.ko.md)를 별도로 추가했다. A650 GPU·7코어·네이티브 터치·0166 깜박임 개선이 포함된다. 아래 기존 iOS 16 빌드 절차와 구분해서 사용한다.
+
 ## y2q에서 되는 것
 
 컴퓨터 없이 폰의 boot 파티션에서 iOS 16.5가 스스로 부팅한다(`xl install-autoboot`).

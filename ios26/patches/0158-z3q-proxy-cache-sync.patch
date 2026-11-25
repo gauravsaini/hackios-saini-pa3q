@@ -1,0 +1,20 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -160,6 +160,7 @@
+ static int
+ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ {
++	if (su.proxy) return ENOTSUP; /* No native MMIO/DMA on the UEFI path. */
+ 	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
+ 	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
+ 	uint64_t ucd_pa = su.dma_pa + DMA_UCD, bounce_pa = su.dma_pa + DMA_BOUNCE;
+@@ -309,6 +310,9 @@
+ static int
+ ufs_sync_cache(void)
+ {
++	/* Proxy writes already finish EFI FlushBlocks and readback before ACK.
++	 * The guest has no native controller state or DMA descriptors to sync. */
++	if (su.proxy) return 0;
+ 	static const uint8_t cdb[10] = { 0x35 };       /* SYNCHRONIZE CACHE(10), whole LUN */
+ 	return ufs_scsi(cdb, sizeof(cdb), 0, false);
+ }

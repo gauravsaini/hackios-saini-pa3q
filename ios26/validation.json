@@ -1,0 +1,11 @@
+{
+  "date": "2026-11-25",
+  "source_manifest": "352 files SHA256 verified",
+  "clean_xnu_overlay": "applied to ac9718fb1af618d5ce8678d0dc6e8a58f252216f; all exported files match tested iOS26 source tree",
+  "loader_efi_build": "passed with local private D421AP ADT; generated files excluded",
+  "python_shell_syntax": "passed for new helpers",
+  "artifact_and_personal_data_scan": "passed for staged paths/content",
+  "fresh_host_full_rom_build": "not validated",
+  "on_device_status": "see tested-profile.json; historical0166 observations, not a new device test",
+  "source_whitespace": "original upstream source and patch whitespace preserved"
+}

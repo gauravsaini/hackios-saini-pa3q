@@ -1,0 +1,190 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index b4bc50a..cea288f 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -652,6 +652,7 @@ z3q_proxy_init(uint64_t pa)
+     su.ready = true;
+     z3q_live_start();
+     z3q_gpu_start();
++    sweet_gpu_init();
+     z3q_sec_ts_init();
+     sweet_sample_start(); /* Optional process sampler, as on the native path. */
+     printf("Z3Q UFS: darwin via loader, %s, no native controller takeover\n",
+diff --git a/bsd/dev/z3q_adreno.c b/bsd/dev/z3q_adreno.c
+index 5aac8d8..74224ae 100644
+--- a/bsd/dev/z3q_adreno.c
++++ b/bsd/dev/z3q_adreno.c
+@@ -4250,3 +4250,56 @@ z3q_gpu_start(void)
+  if (!PE_parse_boot_argn("z3q_gpu",&enable,sizeof(enable)) || enable!=1 || !redwood_platform_is("y2q")) return;
+  redwood_adreno_init();
+ }
++
++/* NativeAdreno v2 adapter's hardware observations, serialized by its GPU lock. */
++bool z3q_gpu_board(void);
++bool z3q_gpu_board(void) { return redwood_platform_is("y2q"); }
++uint32_t z3q_gpu_fence_read(void);
++uint32_t z3q_gpu_fence_read(void) {
++ if (!gpu_kept) return 0;
++ volatile uint32_t *v=(volatile uint32_t *)(core_scratch.memory+GPU_FENCE_AT);
++ to_memory((vm_offset_t)v,4); return *v;
++}
++void z3q_gpu_fence_force(uint32_t fence);
++void z3q_gpu_fence_force(uint32_t fence) {
++ if (!gpu_kept) return;
++ *(volatile uint32_t *)(core_scratch.memory+GPU_FENCE_AT)=fence;
++ to_memory(core_scratch.memory+GPU_FENCE_AT,4);
++}
++uint64_t z3q_gpu_timestamp(void);
++uint64_t z3q_gpu_timestamp(void) {
++ uint32_t hi,lo,again;
++ do { hi=rd(gpu.base+GPU_WORD(CP_ALWAYS_ON_COUNTER)+4);
++ lo=rd(gpu.base+GPU_WORD(CP_ALWAYS_ON_COUNTER));
++ again=rd(gpu.base+GPU_WORD(CP_ALWAYS_ON_COUNTER)+4); } while (hi!=again);
++ return (uint64_t)hi<<32|lo;
++}
++uint64_t z3q_gpu_submit_time(uint32_t fence);
++uint64_t z3q_gpu_submit_time(uint32_t fence) {
++ if (gpu_fence-fence>=GPU_TIMES || !redwood_gpu_done(fence)) return 0;
++ volatile uint64_t *v=(volatile uint64_t *)(core_scratch.memory+GPU_TIMES_AT+16*(fence%GPU_TIMES));
++ to_memory((vm_offset_t)v,16); return v[1]>=v[0]?v[1]-v[0]:0;
++}
++uint32_t z3q_gpu_fault(uint64_t *far,uint32_t *syn);
++uint32_t z3q_gpu_fault(uint64_t *far,uint32_t *syn) {
++ uint32_t ctx=smmu_context(&core_space);
++ *far=(uint64_t)rd(smmu.base+ctx+SMMU_CB_FAR+4)<<32|rd(smmu.base+ctx+SMMU_CB_FAR);
++ *syn=rd(smmu.base+ctx+SMMU_CB_FSYNR0);
++ return rd(smmu.base+ctx+SMMU_CB_FSR);
++}
++void z3q_gpu_program_gmem(void);
++void z3q_gpu_program_gmem(void) {
++ /* Same A6xx UCHE range registers used by the reference a6xx core, with
++  * this board's validated 1152KiB GMEM rather than A640's 1024KiB. */
++ put64(&gpu,"UCHE GMEM start",GPU_WORD(0xe0b),0x100000);
++ put64(&gpu,"UCHE GMEM end",GPU_WORD(0xe0d),0x100000+board->gmem_size-1);
++}
++
++void z3q_gpu_tlb_flush(void);
++void z3q_gpu_tlb_flush(void) {
++ redwood_gpu_mapped();
++ uint32_t ctx=smmu_context(&core_space);
++ wr(smmu.base+ctx+SMMU_CB_TLBIASID,core_space.context);
++ wr(smmu.base+ctx+SMMU_CB_TLBSYNC,1);
++ for(unsigned i=0;i<10000 && (rd(smmu.base+ctx+SMMU_CB_TLBSTATUS)&1);i++) sleep_us(1);
++}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 32f4585..ba0f569 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -43,6 +43,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ /* bsd/dev/sweet_gpu.c: the Adreno 640's 2D engine scales each frame onto the panel (boot-arg sweetgpu=1). */
+ extern "C" {
+ bool sweet_gpu_ready(void);
++bool z3q_gpu_board(void);
+ int sweet_gpu_surface_slot(uint64_t key);
+ int sweet_gpu_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t page_size);
+ int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h, uint32_t pitch,
+@@ -573,6 +574,9 @@ AppleCLCD::copyRow(uint32_t x, uint32_t y, const uint32_t *src, uint32_t n)
+ bool
+ AppleCLCD::presentGPU(const uint8_t *rec)
+ {
++	/* S20 keeps its existing scanout. Metal renders; CPU copies the surface.
++	 * Return before prepare(), so software scanout does not leak wire counts. */
++	if (z3q_gpu_board()) return false;
+ 	uint32_t mask = get32(rec, 0x104), layer = 0;
+ 	if (mask == 0 || (mask & (mask - 1))) {
+ 		return gpu_fallback(0, "not exactly one layer");
+--- /dev/null
++++ b/bsd/dev/z3q_a6_adapter.h
+@@ -0,0 +1,92 @@
++/* z3q A650 hardware backend behind the existing NativeAdreno v2 API. */
++extern bool z3q_gpu_board(void);
++extern bool redwood_gpu_ready(void);
++extern bool redwood_gpu_map(uint64_t,uint64_t,bool);
++extern void redwood_gpu_mapped(void);
++extern void z3q_gpu_tlb_flush(void);
++extern void redwood_gpu_unmap(uint64_t,uint64_t);
++extern uint32_t redwood_gpu_submit(const uint64_t *,const uint32_t *,uint32_t);
++extern bool redwood_gpu_done(uint32_t);
++extern bool redwood_gpu_recover(void);
++extern uint32_t z3q_gpu_fence_read(void);
++extern void z3q_gpu_fence_force(uint32_t);
++extern uint64_t z3q_gpu_timestamp(void);
++extern uint64_t z3q_gpu_submit_time(uint32_t);
++extern uint32_t z3q_gpu_fault(uint64_t *,uint32_t *);
++extern void z3q_gpu_program_gmem(void);
++static int z3q_a6_power_up(struct a6_gpu *g) {
++ if (z3q_gpu_board()) { if (!redwood_gpu_ready()) return -1; z3q_gpu_program_gmem(); return 0; }
++ return a6_power_up(g);
++}
++static void z3q_a6_unmap_high(struct a6_gpu *g) {
++ if (z3q_gpu_board()) { return; }
++ a6_unmap_high(g);
++}
++static int z3q_a6_map_pages(struct a6_gpu *g,uint64_t va,const uint64_t *pages,uint32_t n,uint32_t ps) {
++ if (z3q_gpu_board()) { if (ps<4096 || (ps&4095)) return -1; for (uint32_t i=0;i<n;i++) for(uint32_t o=0;o<ps;o+=4096) if(!redwood_gpu_map(va+(uint64_t)i*ps+o,pages[i]+o,false)) return -1; return 0; }
++ return a6_map_pages(g,va,pages,n,ps);
++}
++static void z3q_a6_tlb_flush(const struct a6_gpu *g) {
++ if (z3q_gpu_board()) { z3q_gpu_tlb_flush(); return; }
++ a6_tlb_flush(g);
++}
++static void z3q_a6_unmap(struct a6_gpu *g,uint64_t va,uint64_t bytes) {
++ if (z3q_gpu_board()) { redwood_gpu_unmap(va,bytes); return; }
++ a6_unmap(g,va,bytes);
++}
++static uint32_t z3q_a6_submit_ibs_async(struct a6_gpu *g,const uint64_t *va,const uint32_t *dw,unsigned n,unsigned timeout) {
++ if (z3q_gpu_board()) { uint32_t f=redwood_gpu_submit(va,dw,n); if(f)g->fence=f; return f; }
++ return a6_submit_ibs_async(g,va,dw,n,timeout);
++}
++static uint32_t z3q_a6_submit_ib_async(struct a6_gpu *g,uint64_t va,uint32_t dw,unsigned timeout) {
++ if (z3q_gpu_board()) { uint32_t f=redwood_gpu_submit(&va,&dw,1); if(f)g->fence=f; return f; }
++ return a6_submit_ib_async(g,va,dw,timeout);
++}
++static int z3q_a6_submit_ib(struct a6_gpu *g,uint64_t va,uint32_t dw,unsigned timeout) {
++ if (z3q_gpu_board()) { uint32_t f=redwood_gpu_submit(&va,&dw,1); if(!f)return -1; g->fence=f; for(unsigned i=0;i<timeout;i++) { if(redwood_gpu_done(f))return 0; a6_delay_ms(1); } return redwood_gpu_done(f)?0:-1; }
++ return a6_submit_ib(g,va,dw,timeout);
++}
++static bool z3q_a6_fence_done(const struct a6_gpu *g,uint32_t f) {
++ if (z3q_gpu_board()) { return redwood_gpu_done(f); }
++ return a6_fence_done(g,f);
++}
++static uint32_t z3q_a6_fence_read(const struct a6_gpu *g) {
++ if (z3q_gpu_board()) { return z3q_gpu_fence_read(); }
++ return a6_fence_read(g);
++}
++static uint64_t z3q_a6_submit_time(const struct a6_gpu *g,uint32_t f) {
++ if (z3q_gpu_board()) { return z3q_gpu_submit_time(f); }
++ return a6_submit_time(g,f);
++}
++static uint64_t z3q_a6_timestamp(const struct a6_gpu *g) {
++ if (z3q_gpu_board()) { return z3q_gpu_timestamp(); }
++ return a6_timestamp(g);
++}
++static uint32_t z3q_a6_fault_status(const struct a6_gpu *g,uint64_t *far,uint32_t *syn) {
++ if (z3q_gpu_board()) { return z3q_gpu_fault(far,syn); }
++ return a6_fault_status(g,far,syn);
++}
++static int z3q_a6_recover(struct a6_gpu *g) {
++ if (z3q_gpu_board()) { return redwood_gpu_recover()?0:-1; }
++ return a6_recover(g);
++}
++static void z3q_a6_fence_force(struct a6_gpu *g) {
++ if (z3q_gpu_board()) { z3q_gpu_fence_force(g->fence); return; }
++ a6_fence_force(g);
++}
++
++#define a6_power_up z3q_a6_power_up
++#define a6_unmap_high z3q_a6_unmap_high
++#define a6_map_pages z3q_a6_map_pages
++#define a6_tlb_flush z3q_a6_tlb_flush
++#define a6_unmap z3q_a6_unmap
++#define a6_submit_ibs_async z3q_a6_submit_ibs_async
++#define a6_submit_ib_async z3q_a6_submit_ib_async
++#define a6_submit_ib z3q_a6_submit_ib
++#define a6_fence_done z3q_a6_fence_done
++#define a6_fence_read z3q_a6_fence_read
++#define a6_submit_time z3q_a6_submit_time
++#define a6_timestamp z3q_a6_timestamp
++#define a6_fault_status z3q_a6_fault_status
++#define a6_recover z3q_a6_recover
++#define a6_fence_force z3q_a6_fence_force

@@ -4,6 +4,10 @@ Experimental iOS 16 / XNU port for **Samsung Galaxy S20 Ultra 5G SM-G988N, Snapd
 
 Based on [hackios-xnu-userland](https://github.com/oosexgang/hackios-xnu-userland), the HackiOS XNU port, and [G986N-iOS](https://github.com/leh0726/G986N-iOS). See [the upstream port notes](docs/UPSTREAM-PORT-README.md) and [z3q hardware notes](docs/Z3Q.md).
 
+## iOS 26 update (2026-11-25)
+
+The separately preserved [iOS 26 source snapshot and status](ios26/README.md) includes the S20 A650 backend, seven-core support, native touch and the 0166 scanout fix. Its build path and limitations differ from the iOS 16 instructions below.
+
 ## Status (2026-10-30)
 
 - iOS home screen boots using an uploaded RAM system image.

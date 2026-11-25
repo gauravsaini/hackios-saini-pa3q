@@ -1,0 +1,294 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 5c8a75f..29c753a 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -115,6 +115,7 @@ static struct {
+ 	uint8_t tag;
+ 	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
+ 	uint32_t secsize;                       /* logical sector size for the BSD layer */
++	bool proxy;
+ 	bool writable;                          /* boot-arg ufsrw=1 */
+ 	bool cache;                             /* boot-arg ufscache=1 */
+ 	bool wait;                              /* boot-arg ufswait=1 */
+@@ -126,6 +127,8 @@ static struct {
+ static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
+ static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
+ 
++#include "z3q_ufs_proxy.inc"
++
+ static inline uint32_t
+ ufs_rd(uint32_t off)
+ {
+@@ -269,6 +272,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ static int
+ ufs_read_blocks(uint64_t lba, uint32_t count)
+ {
++	if (su.proxy) return z3q_proxy_io(lba, count, false);
+ 	if (lba > UINT32_MAX || count > BOUNCE_SIZE / UFS_BLOCK) {
+ 		return EINVAL;
+ 	}
+@@ -287,6 +291,7 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+ static int
+ ufs_write_blocks(uint64_t lba, uint32_t count)
+ {
++	if (su.proxy) return z3q_proxy_io(lba, count, true);
+ 	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
+ 	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
+ 	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX) {
+@@ -592,9 +597,63 @@ static const struct cdevsw sweet_ufs_cdevsw = {
+ 	.d_type       = D_DISK,
+ };
+ 
++static /* Loader-proxy bootstrap: partition and transfer limits checked before publishing. */
+ static int
++z3q_proxy_init(uint64_t pa)
++{
++    if (pa & 7) return EINVAL;
++    vm_offset_t offset = pa & 0x3fff;
++    vm_size_t span = (offset + sizeof(struct loader_block) + 0x3fff) & ~0x3fffULL;
++    vm_offset_t va = ml_io_map_unmappable(pa & ~0x3fffULL, span, VM_WIMG_WCOMB);
++    if (!va) return ENOMEM;
++    z3q_mailbox = (volatile struct loader_block *)(va + offset);
++    if (z3q_mailbox->magic != BLOCK_MAGIC || z3q_mailbox->version != BLOCK_VERSION ||
++        z3q_mailbox->size != sizeof(struct loader_block) ||
++        z3q_mailbox->parts > BLOCK_MAX_PARTS || z3q_mailbox->buffer_size < BOUNCE_SIZE ||
++        z3q_mailbox->buffer_size > (16u << 20) || (z3q_mailbox->buffer_pa & 63)) return EINVAL;
++    bool found = false;
++    for (uint32_t i = 0; i < z3q_mailbox->parts; i++) {
++        volatile struct loader_block_part *p = &z3q_mailbox->part[i];
++        if (memcmp((const void *)p->name, "darwin\0", 7) == 0 && p->block_size == UFS_BLOCK &&
++            !(p->flags & 1) && p->unit == 0 && p->start_lba == 28904448ULL &&
++            p->blocks == 33554427ULL) { z3q_part = i; found = true; break; }
++    }
++    if (!found) { printf("Z3Q UFS: expected S20 darwin partition not offered\n"); return ENXIO; }
++    uint64_t buffer_pa = z3q_mailbox->buffer_pa;
++    offset = buffer_pa & 0x3fff;
++    span = (offset + z3q_mailbox->buffer_size + 0x3fff) & ~0x3fffULL;
++    va = ml_io_map_unmappable(buffer_pa & ~0x3fffULL, span, VM_WIMG_DEFAULT);
++    z3q_shared_buffer = va ? (const uint8_t *)(va + offset) : NULL;
++    if (!z3q_shared_buffer || kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK,
++        0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) return ENOMEM;
++    su.first_block = 0; /* Proxy uses offsets relative to the selected partition. */
++    su.nblocks = z3q_mailbox->part[z3q_part].blocks;
++    su.secsize = DEV_BSIZE;
++    uint32_t rw = 0;
++    PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
++    su.writable = rw == 1 && z3q_mailbox->write_part_plus_one == z3q_part + 1 &&
++        z3q_mailbox->write_first == 0 && z3q_mailbox->write_reserved == (28ULL << 30) / UFS_BLOCK;
++    su.proxy = true;
++    z3q_seq = z3q_mailbox->answer.answered;
++    su.bmajor = bdevsw_add(-1, &sweet_ufs_bdevsw);
++    if (su.bmajor < 0) return ENXIO;
++    su.cmajor = cdevsw_add_with_bdev(-1, &sweet_ufs_cdevsw, su.bmajor);
++    if (su.cmajor < 0) return ENXIO;
++    su.bdev = makedev(su.bmajor, 0);
++    devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0440, "ufsroot0");
++    devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0440, "rufsroot0");
++    su.ready = true;
++    printf("Z3Q UFS: darwin via loader, %s, no native controller takeover\n",
++        su.writable ? "28 GiB bounded writes with readback" : "read-only");
++    return 0;
++}
++
++int
+ sweet_ufs_init(void)
+ {
++	uint64_t proxy_pa = 0;
++	if (PE_parse_boot_argn("ufs_shared_pa", &proxy_pa, sizeof(proxy_pa)) && proxy_pa)
++		return z3q_proxy_init(proxy_pa);
+ 	DTEntry node;
+ 	uintptr_t const *reg = NULL;
+ 	unsigned int size = 0;
+diff --git a/bsd/dev/z3q_ufs_proxy.inc b/bsd/dev/z3q_ufs_proxy.inc
+new file mode 100644
+index 0000000..3c256ec
+--- /dev/null
++++ b/bsd/dev/z3q_ufs_proxy.inc
+@@ -0,0 +1,106 @@
++/* S20 z3q: UEFI block proxy (writes require explicit bounded loader offer). No UFS controller/PHY register writes.
++ * Wire layout matches xnuloader block protocol version 3. */
++#define BLOCK_MAX_PARTS 160
++#define BLOCK_MAGIC 0x4b434f4c42574452ULL
++#define BLOCK_VERSION 3
++struct loader_block_part {
++	char name[36];
++	uint32_t block_size;
++	uint64_t blocks;
++	uint64_t start_lba;            /* where it begins on its unit, in the unit's blocks */
++	uint16_t unit;                 /* the unit it is on, its number among the units; 0xffff: not known */
++	uint8_t lun;                   /* a unit's logical unit number as its device path says; 0xff: it does not */
++	uint8_t flags;                 /* BLOCK_PART_UNIT */
++	uint32_t reserved;
++};
++
++struct loader_block {
++	uint64_t magic;
++	uint32_t version, size;
++	uint32_t parts, buffer_size;
++	uint64_t buffer_pa;
++	/*
++	 * Which partition the loader will take writes for this run (its index plus one; 0: none) and
++	 * from which of its blocks. They sit in what was padding, so the page is the size and the
++	 * version it was and one phone goes on being shared: a loader built before writes existed
++	 * leaves them zero, which is no write, and a kernel built before them leaves ask.op zero,
++	 * which is a read.
++	 */
++	uint32_t write_part_plus_one;
++	uint32_t write_reserved;
++	uint64_t write_first;
++	struct {
++		volatile uint32_t request;
++		uint32_t part;
++		uint64_t lba, count;
++		uint32_t op;                   /* BLOCK_OP_READ, BLOCK_OP_WRITE */
++		uint32_t reserved;
++	} ask __attribute__((aligned(128)));
++	struct {
++		volatile uint32_t answered;
++		uint32_t reserved;
++		int64_t status;
++		uint64_t served, failed, bytes, ticks;
++	} answer __attribute__((aligned(128)));
++	struct loader_block_part part[BLOCK_MAX_PARTS] __attribute__((aligned(128)));
++	/* the loader's offer of an area for this kernel's own transfer request list, and UEFI's list */
++	struct {
++		uint64_t hc_pa;
++		uint64_t area_pa;
++		uint32_t area_size, ucd_offset, ucd_size, slots;
++		uint32_t uefi_utrlba, uefi_utrlbau;
++	} native __attribute__((aligned(128)));
++	struct {
++		volatile uint32_t take_back;   /* the loader's: it takes the controller back, send nothing more */
++	} loader_native __attribute__((aligned(128)));
++	struct {
++		volatile uint32_t list_in;     /* this kernel's: its list is in */
++		uint32_t switched_in, switched_out;
++		volatile uint32_t cnr_at_switch;       /* UTRLCNR when its list went in (for the loader's take-back) */
++	} kernel_native __attribute__((aligned(128)));
++};
++
++_Static_assert(__builtin_offsetof(struct loader_block, ask) == 128, "mailbox ABI");
++_Static_assert(__builtin_offsetof(struct loader_block, answer) == 256, "answer ABI");
++_Static_assert(__builtin_offsetof(struct loader_block, part) == 384, "partition ABI");
++static volatile struct loader_block *z3q_mailbox;
++static const uint8_t *z3q_shared_buffer;
++static uint32_t z3q_part, z3q_seq;
++static bool z3q_proxy_dead;
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
++extern void IOSleep(unsigned int milliseconds);
++extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
++static int
++z3q_proxy_io(uint64_t lba, uint32_t count, bool write)
++{
++    if (z3q_proxy_dead || !count || count > BOUNCE_SIZE / UFS_BLOCK ||
++        lba >= su.nblocks || count > su.nblocks - lba ||
++        (uint64_t)count * UFS_BLOCK > z3q_mailbox->buffer_size) return EIO;
++    if (write && (!su.writable || lba >= z3q_mailbox->write_reserved ||
++        count > z3q_mailbox->write_reserved - lba)) return EROFS;
++    size_t bytes = (size_t)count * UFS_BLOCK;
++    if (write) {
++        memcpy((void *)z3q_shared_buffer, (const void *)(su.dma + DMA_BOUNCE), bytes);
++        FlushPoC_DcacheRegion((vm_offset_t)z3q_shared_buffer, bytes);
++    }
++    uint32_t seq = ++z3q_seq;
++    z3q_mailbox->ask.part = z3q_part;
++    z3q_mailbox->ask.lba = lba;
++    z3q_mailbox->ask.count = count;
++    z3q_mailbox->ask.op = write ? 1 : 0;
++    __asm__ volatile("dmb sy" ::: "memory");
++    z3q_mailbox->ask.request = seq;
++    __asm__ volatile("dmb sy" ::: "memory");
++    uint64_t started = mach_absolute_time(), ns;
++    while (z3q_mailbox->answer.answered != seq) {
++        absolutetime_to_nanoseconds(mach_absolute_time() - started, &ns);
++        if (ns > 20ull * NSEC_PER_SEC) { z3q_proxy_dead = true; return ETIMEDOUT; }
++        if (ns < 2ull * NSEC_PER_MSEC) __builtin_arm_yield(); else IOSleep(1);
++    }
++    __asm__ volatile("dmb sy" ::: "memory");
++    if (z3q_mailbox->answer.status != 0) return EIO;
++    if (write) return 0; /* Loader verified readback before acknowledging. */
++    FlushPoC_DcacheRegion((vm_offset_t)z3q_shared_buffer, bytes);
++    memcpy((void *)(su.dma + DMA_BOUNCE), z3q_shared_buffer, bytes);
++    return 0;
++}
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 72e76d7..10a115b 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -130,6 +130,14 @@ sweet_rtc_seconds(uint32_t *secs)
+ long
+ SweetPlatformExpert::getGMTTimeOfDay(void)
+ {
++	DTEntry node;
++	if (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess) {
++		DTEntry chosen; const void *value; unsigned size;
++		if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++		    SecureDTGetProperty(chosen, "boot-epoch", &value, &size) == kSuccess && size == 8)
++			return (long)*(const uint64_t *)value;
++		return 0;
++	}
+ 	uint32_t rtc = 0;
+ 	uint64_t off = 0;
+ 	if (sweet_rtc_read(&rtc) != 0) {
+@@ -142,6 +150,8 @@ SweetPlatformExpert::getGMTTimeOfDay(void)
+ void
+ SweetPlatformExpert::setGMTTimeOfDay(long secs)
+ {
++	DTEntry node;
++	if (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess) return;
+ 	uint32_t rtc = 0;
+ 	if (sweet_rtc_read(&rtc) == 0) {
+ 		IOLog("SWEET RTC: time set to %ld (RTC %u, offset %ld); the RTC is read-only, not kept\n",
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 45c002c..1e8fc4d 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -38,13 +38,13 @@ const char * gIOKernelConfigTables =
+     "   {"
+     "     'IOClass'         = SweetPlatformExpert;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+-    "     'IONameMatch'     = 'xiaomi,sweet';"
++    "     'IOPropertyMatch' = { 'z3q-platform' = 'samsung,z3q'; };"
+     "     'IOProbeScore'    = 10000:32;"
+     "   },"
+     "   {"
+     "     'IOClass'         = SweetCPU;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+-    "     'IONameMatch'     = 'qcom,kryo470';"
++    "     'IONameMatch'     = 'qcom,kryo585';"
+     "     'IOProbeScore'    = 10000:32;"
+     "   },"
+     "   {"
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index faecfdb..e649919 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -847,6 +847,8 @@ common_start:
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
+ 
++
++
+ #if !VMAPPLE && !defined(SWEET)
+ 	MOV64	x1, SCTLR_EL1_DEFAULT
+ 	cmp		x0, x1
+diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
+index 5322c83..fb12cd6 100644
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -57,11 +57,11 @@
+  * panel, 4320-byte rows). SWEET_EARLY_FB_BLOCK_PA is the 32MB L2 block
+  * [0x9c000000, 0x9e000000) mapped Device-GRE holding it.
+  */
+-#define SWEET_EARLY_FB_PA         0x9d000000
++#define SWEET_EARLY_FB_PA         0x9c000000
+ #define SWEET_EARLY_FB_BLOCK_PA   0x9c000000
+-#define SWEET_EARLY_FB_WIDTH      1080
+-#define SWEET_EARLY_FB_HEIGHT     2400
+-#define SWEET_EARLY_FB_STRIDE     4320
++#define SWEET_EARLY_FB_WIDTH      1440
++#define SWEET_EARLY_FB_HEIGHT     3200
++#define SWEET_EARLY_FB_STRIDE     5760
+ 
+ #define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
+ 

@@ -1,0 +1,109 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 13ff438..39f487b 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1005,6 +1005,18 @@ sweet_gpu_wait_fence(uint32_t fence, uint32_t timeout_ms)
+ 	return rc;
+ }
+ 
++/* CPU scanout must not read a buffer that the GPU is still drawing. */
++int sweet_gpu_wait_scanout(void);
++int
++sweet_gpu_wait_scanout(void)
++{
++ if (!gpu_ready) return 0;
++ lck_mtx_lock(&sweet_gpu_lock);
++ uint32_t fence = gpu.fence;
++ lck_mtx_unlock(&sweet_gpu_lock);
++ return fence ? sweet_gpu_wait_fence(fence, 50) : 0;
++}
++
+ /* Run an IB (user GPU memory) and wait for it. 0, or -1 on a hang/fault (cleared, logged). */
+ int
+ sweet_gpu_submit_user(uint64_t ib_iova, uint32_t dwords, uint32_t timeout_ms, uint32_t *fence_out)
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 4366666..9758f6a 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -63,6 +63,7 @@ extern void rmx1931_battery_init(void);
+ extern void rmx1931_torch_init(void);
+ extern void rmx1931_haptic_init(void);
+ extern void sweet_cpufreq_init(void);
++extern void sweet_z3q_cpufreq_init(void);
+ extern void sweet_pmem_init(void);
+ extern void flame_wlan_init(void);
+ extern void sweet_gpu_init(void);
+@@ -656,6 +657,7 @@ z3q_proxy_init(uint64_t pa)
+     z3q_gpu_start();
+     sweet_gpu_init();
+     z3q_sec_ts_init();
++    sweet_z3q_cpufreq_init();
+     sweet_sample_start(); /* Optional process sampler, as on the native path. */
+     printf("Z3Q UFS: darwin via loader, %s, no native controller takeover\n",
+         su.writable ? "28 GiB bounded writes with readback" : "read-only");
+diff --git a/bsd/dev/z3q_adreno.c b/bsd/dev/z3q_adreno.c
+index 74224ae..dd1c531 100644
+--- a/bsd/dev/z3q_adreno.c
++++ b/bsd/dev/z3q_adreno.c
+@@ -4303,3 +4303,32 @@ void z3q_gpu_tlb_flush(void) {
+  wr(smmu.base+ctx+SMMU_CB_TLBSYNC,1);
+  for(unsigned i=0;i<10000 && (rd(smmu.base+ctx+SMMU_CB_TLBSTATUS)&1);i++) sleep_us(1);
+ }
++
++/* Validated SM8250 EPSS layout, not the SM8150 OSM registers above.
++ * Hardware LUT/CPR/LMh own voltage and thermal frequency restrictions. */
++extern bool z3q_gpu_board(void);
++void sweet_z3q_cpufreq_init(void);
++void
++sweet_z3q_cpufreq_init(void)
++{
++ uint32_t on = 0;
++ if (!z3q_gpu_board() || !PE_parse_boot_argn("z3q_cpufreq", &on, sizeof(on)) || on != 1) return;
++ const uint32_t caps[] = {1800000, 2200000, 2400000};
++ for (unsigned d = 0; d < 3; d++) {
++  vm_offset_t b = ml_io_map(0x18591000ULL + d * 0x1000ULL, 0x1000);
++  if (!b) continue;
++  uint32_t best = 0, best_khz = 0, last = 0;
++  for (unsigned r = 0; r < 40; r++) {
++   uint32_t v = *(volatile uint32_t *)(b + 0x100 + 4*r);
++   uint32_t khz = (v >> 30) ? 19200 * (v & 255) : 300000;
++   if (r && khz <= last) break;
++   last = khz;
++   if (khz >= 300000 && khz <= caps[d]) { best=r; best_khz=khz; }
++  }
++  if (!best_khz) { printf("Z3Q CPUFREQ: invalid LUT domain %u; unchanged\n", d); continue; }
++  uint32_t old = *(volatile uint32_t *)(b + 0x320);
++  *(volatile uint32_t *)(b + 0x320) = best;
++  __asm__ volatile("dsb sy" ::: "memory");
++  printf("Z3Q CPUFREQ: domain %u request row %u -> %u (%u MHz), readback %u\n", d, old, best, best_khz/1000, *(volatile uint32_t *)(b+0x320));
++ }
++}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ba0f569..2cd0007 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -43,6 +43,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ /* bsd/dev/sweet_gpu.c: the Adreno 640's 2D engine scales each frame onto the panel (boot-arg sweetgpu=1). */
+ extern "C" {
+ bool sweet_gpu_ready(void);
++int sweet_gpu_wait_scanout(void);
+ bool z3q_gpu_board(void);
+ int sweet_gpu_surface_slot(uint64_t key);
+ int sweet_gpu_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t page_size);
+@@ -693,6 +694,16 @@ AppleCLCD::present(const uint8_t *rec)
+ 	} else if (!sweet_gpu_ready()) {
+ 		sweet_fb_last_fallback = "GPU not ready";
+ 	}
++ /* z3q uses CPU scanout: SwapEnd must wait for its GPU render target. */
++ if (z3q_gpu_board() && sweet_gpu_ready()) {
++  uint32_t sync = 1;
++  PE_parse_boot_argn("z3q_present_sync", &sync, sizeof(sync));
++  if (sync && sweet_gpu_wait_scanout() != 0) {
++   static unsigned missed;
++   if (missed++ < 4) IOLog("Z3Q FB: unfinished GPU frame skipped\n");
++   return;
++  }
++ }
+ 	fLastPresentGPU = false;
+ 	fCpuPresents++;
+ 	fLastLayerMask = mask;

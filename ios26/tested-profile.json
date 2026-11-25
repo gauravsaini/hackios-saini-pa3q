@@ -1,0 +1,35 @@
+{
+  "bootargs": "-v serial=3 cpus=7 bootcpu=7 ufs=2 rd=ufsroot0 ufsroot=darwin rootrw=1 ufsrw=1 ufs_write=1 z3q_root_rw=1 ignition_level=1 launchd_unsecure_cache=1 keepsyms=1 -enable_kprintf_spam -noprogress cs_integrity_skip=1 fips_mode=0x44 unentitled_ios_sim_launch=1 wdt_test=no_user_checkin wdt=-1 sweetfb_native=1 sweetgpu=1 sweetbattery=0 loader_return_after=600 sweetsample_delay=60 sweetsample_period=60 touchscreen=1 sweetfb_noconsole=1 z3q_gpu=1 gpu=1 adreno_speed=3 gpu_va=1 hotmtl=2 sweetsample=- z3q_cpufreq=1 z3q_present_sync=1 z3q_fb_staging=1",
+  "kernel_sha256": "2646db66253aa899666a4e437b30e5d8bd6a725a5362b5ca909c861ae954996d",
+  "payload_sha256": "98fb9f9f9ecaf8b45eb5ffb8240d771fab7644773a4a41db3dd30e495bc09c73",
+  "physical_tested": true,
+  "change": "offscreen default render target; live panel excluded from render swap buffers",
+  "user_feedback": "깜박임이 없어졌거나 크게 줄었음",
+  "ui_result": "home screen rendered, icons/glyph effects and wallpaper still incomplete",
+  "observed_active_5s_fps": [
+    56.2,
+    60.0,
+    58.2
+  ],
+  "render_buffers": "offscreen IOSurface2/3 bpr5888; physical scanout1 never exported",
+  "stable_long_run_verified": false,
+  "default_payload_sha256": "f298d7052561ab05912acb474317fe44b2b3599071b6ad2b68e13fd71fa6a920",
+  "snapshot": "0166",
+  "last_device_test": "2026-11-23",
+  "root_image_distributed": false,
+  "loader_image_distributed": false,
+  "firmware_distributed": false,
+  "scope": "iOS26 only; iOS27 experiments excluded",
+  "firmware": {
+    "product": "iPhone12,3",
+    "board": "D421AP",
+    "version": "26.5.2",
+    "build": "23F84"
+  },
+  "validated_root": {
+    "format": "raw case-sensitive journaled HFS+",
+    "bytes": 30064771072,
+    "sha256": "556addf9427602955906c63c90c273f26b9aca2c7e0d41998891376139cf915a",
+    "distributed": false
+  }
+}

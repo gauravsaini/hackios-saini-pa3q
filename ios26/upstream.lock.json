@@ -1,0 +1,8 @@
+{
+  "ios26_port_repository": "https://github.com/nithinyadavamaraboina-online/IOS-26-Hot.git",
+  "ios26_port_commit": "d249939b9c36380afaee1a76cf167aeee8347475",
+  "darwin_xnu_build_repository": "https://github.com/blacktop/darwin-xnu-build.git",
+  "darwin_xnu_build_commit": "bd88697145b2d8008bbed951fef99795308262f0",
+  "local_kernel_commit": "c7bd62e",
+  "patches": "0152..0166 are chronological records, not a complete clean-tree patch series; use kernel-overlay for exact source snapshot"
+}

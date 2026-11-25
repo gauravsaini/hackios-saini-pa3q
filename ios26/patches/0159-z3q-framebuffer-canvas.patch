@@ -1,0 +1,15 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -221,6 +221,12 @@
+ 		fLogicalW = SWEET_FB_LOGICAL_W;
+ 		fLogicalH = SWEET_FB_LOGICAL_H;
+ 	}
++	/* IOMobileFramebuffer reads the canvas from its device-tree provider.
++	 * Publish the actual selected canvas before userland can open us; the
++	 * z3q UEFI loader's display nub does not carry these properties yet. */
++	provider->setProperty("canvas-width", &fLogicalW, sizeof(fLogicalW));
++	provider->setProperty("canvas-height", &fLogicalH, sizeof(fLogicalH));
++	IOLog("SWEET FB: provider canvas %ux%u\n", fLogicalW, fLogicalH);
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+ 	fCornerRadius = SWEET_DISPLAY_CORNER_DEFAULT;

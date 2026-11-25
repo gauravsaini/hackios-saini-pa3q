@@ -1,0 +1,59 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index cea288f..4366666 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -26,6 +26,7 @@
+ #include <sys/disk.h>
+ #include <sys/errno.h>
+ #include <sys/proc.h>
++#include <sys/reboot.h>
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+@@ -47,6 +48,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern int get_preemption_level(void);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
++extern kern_return_t thread_terminate(thread_t);
+ extern int hz;
+ static void sweet_log_start(void);
+ extern void sweet_sample_start(void);
+@@ -786,6 +788,21 @@ static struct {
+ 	.log_wrapped = (uintptr_t)&z3q_live_wrapped,
+ 	.log_ring = SWEET_LOG_SIZE,
+ };
++extern int reboot_kernel(int howto, char *message);
++
++static void
++z3q_shutdown_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	/* Use BSD shutdown: stop user processes, sync buffers and unmount HFS.
++	 * Resetting directly from the resident UEFI bypasses those operations.
++	 * The live thread stays separate so UEFI keeps serving block requests. */
++	printf("Z3Q: orderly reboot requested; syncing and unmounting root\n");
++	(void)reboot_kernel(RB_AUTOBOOT, NULL);
++	printf("Z3Q: reboot_kernel returned after shutdown\n");
++	thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static void
+ z3q_live_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -797,6 +814,16 @@ z3q_live_thread(__unused void *arg, __unused wait_result_t wr)
+ 		z3q_live_wrapped = total >= SWEET_LOG_SIZE;
+ 		__asm__ volatile("dmb ishst" ::: "memory");
+ 		z3q_live.heartbeat++;
++		if (__atomic_load_n(&z3q_live.stop, __ATOMIC_ACQUIRE) == 1) {
++			thread_t shutdown;
++			__atomic_store_n(&z3q_live.stop, 2, __ATOMIC_RELEASE);
++			if (kernel_thread_start(z3q_shutdown_thread, NULL, &shutdown) == KERN_SUCCESS) {
++				thread_deallocate(shutdown);
++			} else {
++				__atomic_store_n(&z3q_live.stop, 0, __ATOMIC_RELEASE);
++				printf("Z3Q: cannot start shutdown thread\n");
++			}
++		}
+ 		(void)tsleep(&chan, PZERO, "z3qlive", 2 * hz);
+ 	}
+ }

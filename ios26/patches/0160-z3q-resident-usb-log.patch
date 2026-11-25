@@ -1,0 +1,61 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -50,6 +50,7 @@
+ extern int hz;
+ static void sweet_log_start(void);
+ extern void sweet_sample_start(void);
++static void z3q_live_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_fts_init(void);
+@@ -647,6 +648,7 @@
+     devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0440, "ufsroot0");
+     devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0440, "rufsroot0");
+     su.ready = true;
++    z3q_live_start();
+     sweet_sample_start(); /* Optional process sampler, as on the native path. */
+     printf("Z3Q UFS: darwin via loader, %s, no native controller takeover\n",
+         su.writable ? "28 GiB bounded writes with readback" : "read-only");
+@@ -764,6 +766,42 @@
+ 
+ static char sweet_log_ring[SWEET_LOG_SIZE];
+ static uint64_t _Atomic sweet_log_total;
++/* Resident z3q loader's read-only log/heartbeat ABI. Pointer fields are
++ * linked kernel VAs; the loader translates them with the Mach-O slide. */
++static uint32_t z3q_live_len, z3q_live_at;
++static uint8_t z3q_live_wrapped;
++static struct {
++	uint64_t magic, heartbeat, log, log_len, log_ring_at, log_wrapped;
++	uint64_t log_head, log_ring, recording, stop, magic2, sound, power;
++} z3q_live __attribute__((used, aligned(8))) = {
++	.magic = 0x214556494c554e58ULL,
++	.log = (uintptr_t)sweet_log_ring,
++	.log_len = (uintptr_t)&z3q_live_len,
++	.log_ring_at = (uintptr_t)&z3q_live_at,
++	.log_wrapped = (uintptr_t)&z3q_live_wrapped,
++	.log_ring = SWEET_LOG_SIZE,
++};
++static void
++z3q_live_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	for (;;) {
++		uint64_t total = os_atomic_load(&sweet_log_total, acquire);
++		z3q_live_len = total < SWEET_LOG_SIZE ? (uint32_t)total : SWEET_LOG_SIZE;
++		z3q_live_at = total % SWEET_LOG_SIZE;
++		z3q_live_wrapped = total >= SWEET_LOG_SIZE;
++		__asm__ volatile("dmb ishst" ::: "memory");
++		z3q_live.heartbeat++;
++		(void)tsleep(&chan, PZERO, "z3qlive", 2 * hz);
++	}
++}
++static void
++z3q_live_start(void)
++{
++	thread_t thread;
++	if (kernel_thread_start(z3q_live_thread, NULL, &thread) == KERN_SUCCESS)
++		thread_deallocate(thread);
++}
+ static int sweet_log_chan;
+ static uint32_t sweet_log_secs = SWEET_LOG_SECS;
+ 

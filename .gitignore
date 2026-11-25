@@ -105,3 +105,16 @@ __pycache__/
 /uefi/files/Resources/DTBs/z3q.dtb
 *.pem
 *.key
+
+# iOS26 source-only port
+!/ios26/
+/ios26/work/
+/ios26/out/
+/ios26/phone/*/out/
+/ios26/loader/identity*.h
+/ios26/loader/*.efi
+/ios26/loader/*.obj
+/ios26/loader/*.adt
+**/*.private.h
+/ios26/**/*.dylib
+/ios26/**/*.a
