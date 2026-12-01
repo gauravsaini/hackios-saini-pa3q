@@ -1,0 +1,17 @@
+# Project Timeline — hackios-saini (Samsung Galaxy S25 Ultra / `pa3q`)
+
+## UPDATED ON : 2026-12-01
+
+### feat (2026-12-01) — Samsung Galaxy S25 Ultra (`pa3q` / `SM-S938B`) M1–M3 port
+
+1. **Port Scope**: Added live ADB capture/probe (`tools/android/pa3q-{inspect.sh,probe.c}`), `pa3q` profile (`common/devices/pa3q.{conf,platform.c}`), `xnuloader` `LOADER_TARGET_PA3Q` + `lld@21` discovery, Mu-Silicium `pa3qPkg` + `pa3q.toml` fail-closed scaffolding, A/B-safe `mkxnuimg.py`/`xl`/`darwin-write.py`, and XNU `pa3q` platform/UFS/FB gating.
+2. **Tests**: `pa3q-inspect.sh` + `/data/local/tmp` probe PASS on `SM-S938B`; `LOADER_TARGET=PA3Q` builds `loader.efi`; `./xnu-build.sh --check` cleanly reports 8 missing external SDK/toolchain inputs.
+3. **Files changed**: `docs/PA3Q.md`, `common/*`, `xnuloader/*`, `uefi/*`, `mkxnuimg.py`, `xl`, `tools/darwin-write.py`, `tools/android/pa3q-*`, `xnu/*`, `xnu-build.sh`.
+
+## UPDATED ON : 2026-12-01
+
+### fix (2026-12-01) — M4-T1 APFS OpenSSL/zbitmap build, .gitignore, docs & E2E Tier 1
+
+1. **M4-T1 Fixes**: Added portable OpenSSL discovery + `apfs_zbitmap.c` + `-lcrypto` to `tools/apfs/{run-tests.sh,build-tool.sh}`; whitelisted `!/tests/` and `!/TIMELINE.md` and ignored `pa3q` local blobs in `.gitignore`; reconciled `F5_T1_02`, `F5_T1_03`, and `F6_T1_01` in `tests/e2e_pa3q/` without weakening M1–M3 guards; updated `docs/PA3Q.md` & `_template.conf`.
+2. **Tests** (before → after): APFS `run-tests.sh` fail → PASS (0 warnings); E2E `--tier 1 --verify-remote` 36/45 → 45/45; `--self-check` 105/105 PASS.
+3. **Files changed**: `tools/apfs/{run-tests.sh,build-tool.sh}`, `tests/e2e_pa3q/{test_f5_uefi_pa3qpkg.py,test_f6_packaging_safety.py}`, `.gitignore`, `common/devices/_template.conf`, `docs/PA3Q.md`, `TIMELINE.md`.

@@ -27,6 +27,8 @@
 !/wifi/
 !/userland/
 !/ios165/
+!/tests/
+!/TIMELINE.md
 
 __pycache__/
 *~
@@ -90,6 +92,7 @@ __pycache__/
 !/xnu-deps/build/lzbitmap/libzbitmap.c
 !/xnu-deps/build/lzbitmap/libzbitmap.h
 /tools/android/f2fs-resize
+/tools/android/pa3q-probe
 
 
 # Local hardware and build inputs
@@ -102,7 +105,9 @@ __pycache__/
 /out/
 /work/
 /uefi/files/Binaries/z3q/
+/uefi/files/Binaries/pa3q/
 /uefi/files/Resources/DTBs/z3q.dtb
+/uefi/files/Resources/DTBs/pa3q.dtb
 *.pem
 *.key
 

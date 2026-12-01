@@ -47,9 +47,42 @@ python3 "$HERE/test_sparse.py" || fail=1
 echo
 
 echo "== 1c. the C that reads file contents without the lock, on made-up runs (holes, ends inside blocks)"
+OPENSSL_CFLAGS=()
+OPENSSL_LDFLAGS=()
+add_openssl_prefix() {
+	local p=$1
+	if [ -n "$p" ] && [ -f "$p/include/openssl/sha.h" ]; then
+		OPENSSL_CFLAGS=("-I$p/include")
+		[ -d "$p/lib" ] && OPENSSL_LDFLAGS=("-L$p/lib")
+		return 0
+	fi
+	return 1
+}
+if [ -n "${OPENSSL_PREFIX:-}" ]; then
+	add_openssl_prefix "$OPENSSL_PREFIX" || true
+fi
+if [ ${#OPENSSL_CFLAGS[@]} -eq 0 ]; then
+	for d in \
+		/opt/homebrew/opt/openssl@3 \
+		/usr/local/opt/openssl@3 \
+		/opt/homebrew/opt/openssl \
+		/usr/local/opt/openssl; do
+		add_openssl_prefix "$d" && break
+	done
+fi
+if [ ${#OPENSSL_CFLAGS[@]} -eq 0 ] && command -v brew >/dev/null 2>&1; then
+	p=$(brew --prefix openssl@3 2>/dev/null || brew --prefix openssl 2>/dev/null || true)
+	add_openssl_prefix "$p" || true
+fi
+if [ ${#OPENSSL_CFLAGS[@]} -eq 0 ] && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists openssl 2>/dev/null; then
+	for tok in $(pkg-config --cflags-only-I openssl 2>/dev/null); do OPENSSL_CFLAGS+=("$tok"); done
+	for tok in $(pkg-config --libs-only-L openssl 2>/dev/null); do OPENSSL_LDFLAGS+=("$tok"); done
+fi
 if cc -std=c11 -O2 -w -I"$HERE/host-shim" -c -o "$TMP/deflate.o" "$HDR_DIR/apfs_deflate.c" &&
 	cc -std=c11 -D_DEFAULT_SOURCE -O1 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
-	-I"$HDR_DIR" -o "$TMP/test_fetch" "$HERE/test_fetch.c" "$TMP/deflate.o" -lz -pthread; then
+	${OPENSSL_CFLAGS[@]+"${OPENSSL_CFLAGS[@]}"} -I"$HDR_DIR" -o "$TMP/test_fetch" \
+	"$HERE/test_fetch.c" "$HDR_DIR/apfs_zbitmap.c" "$TMP/deflate.o" \
+	${OPENSSL_LDFLAGS[@]+"${OPENSSL_LDFLAGS[@]}"} -lz -lcrypto -pthread; then
 	"$TMP/test_fetch" || fail=1
 else
 	echo "   would not build"

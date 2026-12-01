@@ -39,7 +39,38 @@ if [ -f "$XNUBSD/vfs/vfs_unicode.c" ] && [ -f "$XNUBSD/sys/unicode.h" ]; then
 else
 	echo "build-tool.sh: no bsd/vfs/vfs_unicode.c: names other than plain ASCII are found by reading the directory" >&2
 fi
-cc -std=c11 -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -I"$SRC" -I"$HERE" \
+OPENSSL_CFLAGS=()
+OPENSSL_LDFLAGS=()
+add_openssl_prefix() {
+	local p=$1
+	if [ -n "$p" ] && [ -f "$p/include/openssl/sha.h" ]; then
+		OPENSSL_CFLAGS=("-I$p/include")
+		[ -d "$p/lib" ] && OPENSSL_LDFLAGS=("-L$p/lib")
+		return 0
+	fi
+	return 1
+}
+if [ -n "${OPENSSL_PREFIX:-}" ]; then
+	add_openssl_prefix "$OPENSSL_PREFIX" || true
+fi
+if [ ${#OPENSSL_CFLAGS[@]} -eq 0 ]; then
+	for d in \
+		/opt/homebrew/opt/openssl@3 \
+		/usr/local/opt/openssl@3 \
+		/opt/homebrew/opt/openssl \
+		/usr/local/opt/openssl; do
+		add_openssl_prefix "$d" && break
+	done
+fi
+if [ ${#OPENSSL_CFLAGS[@]} -eq 0 ] && command -v brew >/dev/null 2>&1; then
+	p=$(brew --prefix openssl@3 2>/dev/null || brew --prefix openssl 2>/dev/null || true)
+	add_openssl_prefix "$p" || true
+fi
+if [ ${#OPENSSL_CFLAGS[@]} -eq 0 ] && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists openssl 2>/dev/null; then
+	for tok in $(pkg-config --cflags-only-I openssl 2>/dev/null); do OPENSSL_CFLAGS+=("$tok"); done
+	for tok in $(pkg-config --libs-only-L openssl 2>/dev/null); do OPENSSL_LDFLAGS+=("$tok"); done
+fi
+cc -std=c11 -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter ${OPENSSL_CFLAGS[@]+"${OPENSSL_CFLAGS[@]}"} -I"$SRC" -I"$HERE" \
 	$TOOL_CFLAGS -o "$OUT" "$HERE/apfs-tool.c" "$SRC/apfs_lib.c" "$SRC/apfs_write.c" "$SRC/apfs_store.c" "$SRC/apfs_zbitmap.c" \
-	"$OBJ/apfs_deflate.o" $UNI -lz -lcrypto -pthread
+	"$OBJ/apfs_deflate.o" $UNI ${OPENSSL_LDFLAGS[@]+"${OPENSSL_LDFLAGS[@]}"} -lz -lcrypto -pthread
 echo "build-tool.sh: $OUT (from $SRC)"

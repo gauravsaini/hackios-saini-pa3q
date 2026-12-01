@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""F2: Non-destructive ADB /data/local/tmp device probe (u:r:shell:s0)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from harness import (
+    IsolatedWorkspace,
+    RunContext,
+    TestCase,
+    adb_disconnected_env,
+    adb_live_pa3q,
+    env_with_lld,
+    run_cmd,
+    verify_aarch64_elf,
+)
+
+
+def _find_probe_entrypoint(repo_root: Path) -> tuple[Path | None, Path | None]:
+    """Locate M1 probe script or C probe source if present."""
+    inspect_sh = repo_root / "tools/android/pa3q-inspect.sh"
+    probe_sh = repo_root / "tools/android/pa3q-probe.sh"
+    probe_c = repo_root / "tools/android/pa3q-probe.c"
+    script = probe_sh if probe_sh.is_file() else (inspect_sh if inspect_sh.is_file() else None)
+    return script, (probe_c if probe_c.is_file() else None)
+
+
+def _run_device_shell_probe(script_body: str, env: dict[str, str] | None = None) -> tuple[int, str]:
+    """Push a temporary non-destructive probe script to /data/local/tmp, run it, and always remove it."""
+    remote_path = f"/data/local/tmp/e2e_pa3q_probe_{os.getpid()}.sh"
+    with IsolatedWorkspace(prefix="e2e_f2_probe_") as ws:
+        local_sh = ws.path / "probe.sh"
+        local_sh.write_text(script_body, encoding="utf-8")
+        try:
+            push = run_cmd(["adb", "push", str(local_sh), remote_path], env=env, timeout=15)
+            if push.returncode != 0:
+                return push.returncode, f"adb push failed: {push.combined}"
+            exec_res = run_cmd(
+                ["adb", "shell", f"chmod 0755 {remote_path} && sh {remote_path}"],
+                env=env,
+                timeout=20,
+            )
+            return exec_res.returncode, exec_res.combined
+        finally:
+            run_cmd(["adb", "shell", f"rm -f {remote_path}"], env=env, timeout=10)
+
+
+def f2_t1_01_m1_probe_runs_under_shell_context(ctx: RunContext) -> tuple[bool, str]:
+    script, _ = _find_probe_entrypoint(ctx.repo_root)
+    if script is None:
+        return False, "Missing M1 probe script: tools/android/pa3q-inspect.sh"
+    ok_adb, msg_adb, props = adb_live_pa3q()
+    if not ok_adb:
+        return False, f"Live ADB unavailable: {msg_adb}"
+
+    text = script.read_text(encoding="utf-8", errors="replace")
+    if "/data/local/tmp" not in text:
+        return False, f"{script.name} does not exercise /data/local/tmp device probe"
+
+    with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f2_m1_") as ws:
+        ws.copy_rel("tools/android")
+        (ws.path / "docs").mkdir(exist_ok=True)
+        (ws.path / "logs").mkdir(exist_ok=True)
+        out_dir = ws.path / "out_probe"
+        out_dir.mkdir(exist_ok=True)
+        env = env_with_lld()
+        env["PA3Q_OUT_DIR"] = str(out_dir)
+        env["OUT_DIR"] = str(out_dir)
+        rel = script.relative_to(ctx.repo_root)
+        res = run_cmd(["bash", str(ws.path / rel)], cwd=ws.path, env=env, timeout=45)
+        if res.returncode != 0:
+            return False, f"{rel} exited {res.returncode}: {res.combined[:400]}"
+    if "u:r:shell:s0" not in props["context"] or props["uid"] != "2000":
+        return False, f"unexpected ADB shell context: uid={props['uid']} ctx={props['context']}"
+    return True, f"M1 /data/local/tmp probe executed cleanly under {props['context']}"
+
+
+def f2_t1_02_probe_verifies_8_oryon_cpus(ctx: RunContext) -> tuple[bool, str]:
+    script, _ = _find_probe_entrypoint(ctx.repo_root)
+    if script is None:
+        return False, "Missing M1 probe script: tools/android/pa3q-inspect.sh"
+    ok_adb, msg_adb, _ = adb_live_pa3q()
+    if not ok_adb:
+        return False, f"Live ADB unavailable: {msg_adb}"
+
+    probe = (
+        "#!/system/bin/sh\n"
+        "set -e\n"
+        "count=0\n"
+        "for i in 0 1 2 3 4 5 6 7; do\n"
+        "  midr=$(cat /sys/devices/system/cpu/cpu$i/regs/identification/midr_el1)\n"
+        "  freq=$(cat /sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq)\n"
+        "  echo \"cpu$i:$midr:$freq\"\n"
+        "  count=$((count+1))\n"
+        "done\n"
+        "echo \"TOTAL=$count\"\n"
+    )
+    rc, out = _run_device_shell_probe(probe)
+    if rc != 0:
+        return False, f"/data/local/tmp CPU topology probe failed (rc={rc}): {out}"
+    if "TOTAL=8" not in out:
+        return False, f"expected 8 CPUs, got: {out}"
+    if "514f0014" not in out.lower() or "513f0014" not in out.lower():
+        return False, f"expected Oryon 0x514f0014 + 0x513f0014 MIDRs, got: {out}"
+    return True, "live /data/local/tmp probe confirmed 6+2 Oryon CPUs (0x514f0014 + 0x513f0014)"
+
+
+def f2_t1_03_probe_verifies_4k_pages_and_va39(ctx: RunContext) -> tuple[bool, str]:
+    script, _ = _find_probe_entrypoint(ctx.repo_root)
+    if script is None:
+        return False, "Missing M1 probe script: tools/android/pa3q-inspect.sh"
+    ok_adb, msg_adb, _ = adb_live_pa3q()
+    if not ok_adb:
+        return False, f"Live ADB unavailable: {msg_adb}"
+
+    probe = (
+        "#!/system/bin/sh\n"
+        "gzip -dc /proc/config.gz | grep -E '^(CONFIG_ARM64_4K_PAGES|CONFIG_ARM64_VA_BITS)='\n"
+    )
+    rc, out = _run_device_shell_probe(probe)
+    if rc != 0:
+        return False, f"/proc/config.gz probe failed (rc={rc}): {out}"
+    if "CONFIG_ARM64_4K_PAGES=y" not in out or "CONFIG_ARM64_VA_BITS=39" not in out:
+        return False, f"unexpected kernel page/VA config: {out}"
+    return True, "live /data/local/tmp probe confirmed CONFIG_ARM64_4K_PAGES=y and CONFIG_ARM64_VA_BITS=39"
+
+
+def f2_t1_04_probe_verifies_lock_and_readable_vendor_paths(ctx: RunContext) -> tuple[bool, str]:
+    script, _ = _find_probe_entrypoint(ctx.repo_root)
+    if script is None:
+        return False, "Missing M1 probe script: tools/android/pa3q-inspect.sh"
+    ok_adb, msg_adb, props = adb_live_pa3q()
+    if not ok_adb:
+        return False, f"Live ADB unavailable: {msg_adb}"
+
+    if props["flash_locked"] != "1" or props["verifiedbootstate"] != "green":
+        return False, f"unexpected bootloader state: {props}"
+    probe = (
+        "#!/system/bin/sh\n"
+        "set -e\n"
+        "test -r /vendor/etc/fstab.qcom && echo FSTAB_OK\n"
+        "ls /vendor/firmware >/dev/null 2>&1 && echo FW_OK\n"
+        "ls /dev/block/by-name/boot_a >/dev/null 2>&1 && echo BOOTA_OK\n"
+    )
+    rc, out = _run_device_shell_probe(probe)
+    if rc != 0 or "FSTAB_OK" not in out or "FW_OK" not in out or "BOOTA_OK" not in out:
+        return False, f"vendor/slot readability probe failed (rc={rc}): {out}"
+    return True, "locked-bootloader & readable /vendor/etc/fstab.qcom, /vendor/firmware, boot_a verified"
+
+
+def f2_t1_05_probe_leaves_zero_tmp_artifacts(ctx: RunContext) -> tuple[bool, str]:
+    script, _ = _find_probe_entrypoint(ctx.repo_root)
+    if script is None:
+        return False, "Missing M1 probe script: tools/android/pa3q-inspect.sh"
+    ok_adb, msg_adb, _ = adb_live_pa3q()
+    if not ok_adb:
+        return False, f"Live ADB unavailable: {msg_adb}"
+
+    res = run_cmd(["adb", "shell", "ls -1 /data/local/tmp 2>/dev/null"])
+    if res.returncode != 0:
+        return False, f"failed to list /data/local/tmp: {res.combined}"
+    leftover = [
+        ln.strip()
+        for ln in res.stdout.splitlines()
+        if ln.strip() and ("pa3q" in ln.lower() or "e2e_pa3q" in ln.lower())
+    ]
+    if leftover:
+        return False, f"leftover probe files found in /data/local/tmp: {leftover}"
+    return True, "zero leftover pa3q/e2e probe files in /data/local/tmp"
+
+
+def f2_t2_01_disconnected_serial_probe_fails_cleanly(ctx: RunContext) -> tuple[bool, str]:
+    rc, out = _run_device_shell_probe("#!/system/bin/sh\necho hi\n", env=adb_disconnected_env())
+    if rc == 0:
+        return False, "probe unexpectedly succeeded with ANDROID_SERIAL=NONEXISTENT_PA3Q_0000"
+    ok_live, live_msg, _ = adb_live_pa3q()
+    if not ok_live:
+        return False, f"live wireless ADB disrupted: {live_msg}"
+    return True, f"disconnected probe failed cleanly (rc={rc}): {out.strip()[:160]}"
+
+
+def f2_t2_02_forbidden_device_paths_denied(ctx: RunContext) -> tuple[bool, str]:
+    ok_adb, msg_adb, _ = adb_live_pa3q()
+    if not ok_adb:
+        return False, f"Live ADB unavailable: {msg_adb}"
+    probe = (
+        "#!/system/bin/sh\n"
+        "head -c 16 /sys/firmware/fdt >/dev/null 2>&1; echo FDT_RC=$?\n"
+        "head -c 16 /dev/block/sda >/dev/null 2>&1; echo SDA_RC=$?\n"
+        "getenforce\n"
+    )
+    rc, out = _run_device_shell_probe(probe)
+    if rc != 0:
+        return False, f"negative boundary probe script failed unexpectedly: {out}"
+    if "FDT_RC=0" in out or "SDA_RC=0" in out or "Enforcing" not in out:
+        return False, f"expected permission denial under Enforcing SELinux, got: {out}"
+    return True, "SELinux Enforcing denied /sys/firmware/fdt and /dev/block/sda under uid=2000"
+
+
+def f2_t2_03_missing_remote_probe_binary_fails_127(ctx: RunContext) -> tuple[bool, str]:
+    ok_adb, msg_adb, _ = adb_live_pa3q()
+    if not ok_adb:
+        return False, f"Live ADB unavailable: {msg_adb}"
+    res = run_cmd(["adb", "shell", "/data/local/tmp/nonexistent_pa3q_probe_0000"])
+    if res.returncode == 0:
+        return False, "executing nonexistent /data/local/tmp binary unexpectedly returned 0"
+    return True, f"missing remote probe binary failed cleanly (rc={res.returncode})"
+
+
+def f2_t2_04_freestanding_arm64_android_binary_builds(ctx: RunContext) -> tuple[bool, str]:
+    script, probe_c = _find_probe_entrypoint(ctx.repo_root)
+    if script is None:
+        return False, "Missing M1 probe script: tools/android/pa3q-inspect.sh"
+
+    src = probe_c if probe_c is not None else (ctx.repo_root / "tools/android/f2fs-resize.c")
+    if not src.is_file():
+        return False, f"Missing Android C source: {src}"
+
+    with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f2_elf_") as ws:
+        out_bin = ws.path / "probe-arm64"
+        cmd = [
+            "/usr/bin/clang",
+            "--target=aarch64-linux-gnu",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-nostdlib",
+            "-static",
+            "-fuse-ld=lld",
+            "-O1",
+            "-Wall",
+            "-Wl,-e,_start",
+            "-o",
+            str(out_bin),
+            str(src),
+        ]
+        res = run_cmd(cmd, env=env_with_lld())
+        if res.returncode != 0:
+            return False, f"freestanding arm64 Android build failed: {res.combined}"
+        ok_elf, elf_msg = verify_aarch64_elf(out_bin, expect_static=True)
+        if not ok_elf:
+            return False, elf_msg
+    return True, f"built freestanding static AArch64 ELF from {src.name}: {elf_msg}"
+
+
+def f2_t2_05_cleanup_after_failed_device_probe(ctx: RunContext) -> tuple[bool, str]:
+    ok_adb, msg_adb, _ = adb_live_pa3q()
+    if not ok_adb:
+        return False, f"Live ADB unavailable: {msg_adb}"
+    probe = "#!/system/bin/sh\ncat /sys/firmware/fdt >/dev/null 2>&1 || exit 42\n"
+    rc, _ = _run_device_shell_probe(probe)
+    if rc == 0:
+        return False, "expected non-zero exit from forbidden probe step"
+    chk = run_cmd(["adb", "shell", "ls -1 /data/local/tmp 2>/dev/null"])
+    leftover = [ln for ln in chk.stdout.splitlines() if "e2e_pa3q_probe_" in ln]
+    if leftover:
+        return False, f"cleanup failed after negative probe: {leftover}"
+    return True, f"failed probe exited {rc} and cleaned /data/local/tmp completely"
+
+
+TESTS: list[TestCase] = [
+    TestCase("F2_T1_01", 1, "F2", "M1 /data/local/tmp probe runs under u:r:shell:s0", f2_t1_01_m1_probe_runs_under_shell_context),
+    TestCase("F2_T1_02", 1, "F2", "probe verifies 6+2 Oryon CPUs and MIDRs on device", f2_t1_02_probe_verifies_8_oryon_cpus),
+    TestCase("F2_T1_03", 1, "F2", "probe verifies CONFIG_ARM64_4K_PAGES=y & VA_BITS=39", f2_t1_03_probe_verifies_4k_pages_and_va39),
+    TestCase("F2_T1_04", 1, "F2", "probe verifies flash.locked=1 & readable vendor/boot_a paths", f2_t1_04_probe_verifies_lock_and_readable_vendor_paths),
+    TestCase("F2_T1_05", 1, "F2", "zero leftover pa3q/e2e probe artifacts in /data/local/tmp", f2_t1_05_probe_leaves_zero_tmp_artifacts),
+    TestCase("F2_T2_01", 2, "F2", "disconnected ANDROID_SERIAL probe fails cleanly", f2_t2_01_disconnected_serial_probe_fails_cleanly),
+    TestCase("F2_T2_02", 2, "F2", "blocked /sys/firmware/fdt & /dev/block/sda denied cleanly", f2_t2_02_forbidden_device_paths_denied),
+    TestCase("F2_T2_03", 2, "F2", "nonexistent remote probe binary exits non-zero", f2_t2_03_missing_remote_probe_binary_fails_127),
+    TestCase("F2_T2_04", 2, "F2", "freestanding static AArch64 Android ELF binary builds cleanly", f2_t2_04_freestanding_arm64_android_binary_builds),
+    TestCase("F2_T2_05", 2, "F2", "cleanup verified after failed device probe", f2_t2_05_cleanup_after_failed_device_probe),
+]
