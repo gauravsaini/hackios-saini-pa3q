@@ -24,11 +24,13 @@ def _run_loader_build(
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, Path | None]:
     ws.copy_rel("xnuloader")
+    (ws.path / "xnuloader/loader.efi").unlink(missing_ok=True)
+    (ws.path / "xnuloader/loader.obj").unlink(missing_ok=True)
     run_env = (env or os.environ).copy()
+    for var in ("PAYLOAD_BASE", "LOADER_TARGET", "UEFI_TARGET", "DEVICE", "XL_DEVICE", "KIND", "LLD_LINK"):
+        run_env.pop(var, None)
     if target is not None:
         run_env["LOADER_TARGET"] = target
-    else:
-        run_env.pop("LOADER_TARGET", None)
     res = run_cmd(["bash", str(ws.path / "xnuloader/build.sh")], cwd=ws.path / "xnuloader", env=run_env, timeout=60)
     efi = ws.path / "xnuloader/loader.efi"
     return res.returncode, res.combined, (efi if efi.is_file() else None)
@@ -44,6 +46,8 @@ def f4_t1_01_build_pa3q_default_path_discovers_lld(ctx: RunContext) -> tuple[boo
         rc, out, efi = _run_loader_build(ws, "PA3Q", env=os.environ.copy())
         if rc != 0 or efi is None:
             return False, f"LOADER_TARGET=PA3Q xnuloader/build.sh failed with default PATH (rc={rc}): {out}"
+        if b"pa3q" not in efi.read_bytes():
+            return False, "LOADER_TARGET=PA3Q loader.efi missing 'pa3q' platform bytes"
         return True, f"LOADER_TARGET=PA3Q built loader.efi ({efi.stat().st_size} bytes) under default PATH"
 
 
@@ -56,6 +60,8 @@ def f4_t1_02_pa3q_loader_efi_is_valid_pe32_aarch64(ctx: RunContext) -> tuple[boo
         rc, out, efi = _run_loader_build(ws, "PA3Q", env=env_with_lld())
         if rc != 0 or efi is None:
             return False, f"LOADER_TARGET=PA3Q build failed (rc={rc}): {out}"
+        if b"pa3q" not in efi.read_bytes():
+            return False, "LOADER_TARGET=PA3Q loader.efi missing 'pa3q' platform bytes"
         ok, detail = verify_pe32_efi(efi)
         return ok, detail
 
@@ -124,7 +130,9 @@ def f4_t1_04_z3q_and_default_targets_still_build(ctx: RunContext) -> tuple[bool,
             ok, detail = verify_pe32_efi(efi)
             if not ok:
                 return False, f"regression for LOADER_TARGET={target!r}: {detail}"
-    return True, "non-regression: LOADER_TARGET=z3q and default target build valid PE32+ EFI binaries"
+            if b"pa3q" in efi.read_bytes():
+                return False, f"LOADER_TARGET={target!r} unexpectedly contains 'pa3q' platform bytes"
+    return True, "non-regression: LOADER_TARGET=z3q and default target build valid PE32+ EFI binaries without pa3q bytes"
 
 
 def f4_t1_05_mkpayload_packs_pa3q_loader_efi(ctx: RunContext) -> tuple[bool, str]:
@@ -179,18 +187,22 @@ def f4_t2_01_platform_pa3q_guards_z3q_darwin_and_unverified_mmio(ctx: RunContext
 def f4_t2_02_build_sh_fails_cleanly_without_lld_link(ctx: RunContext) -> tuple[bool, str]:
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f4_nolld_") as ws:
         ws.copy_rel("xnuloader")
+        (ws.path / "xnuloader/loader.efi").unlink(missing_ok=True)
+        (ws.path / "xnuloader/loader.obj").unlink(missing_ok=True)
         fake_bin = ws.path / "fake_bin"
         fake_bin.mkdir()
         stub = fake_bin / "lld-link"
         stub.write_text("#!/bin/sh\necho 'lld-link: disabled for negative test' >&2\nexit 127\n", encoding="utf-8")
         stub.chmod(0o755)
         env = os.environ.copy()
+        for var in ("PAYLOAD_BASE", "UEFI_TARGET", "DEVICE", "XL_DEVICE", "KIND"):
+            env.pop(var, None)
         env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
         env["LLD_LINK"] = "/nonexistent/lld-link"
         env["LOADER_TARGET"] = "PA3Q"
         res = run_cmd(["bash", str(ws.path / "xnuloader/build.sh")], cwd=ws.path / "xnuloader", env=env)
-        if res.returncode == 0:
-            return False, "xnuloader/build.sh succeeded even when lld-link failed/missing"
+        if res.returncode == 0 or (ws.path / "xnuloader/loader.efi").exists():
+            return False, "xnuloader/build.sh succeeded or left loader.efi even when lld-link failed/missing"
     return True, f"xnuloader/build.sh failed cleanly (rc={res.returncode}) when lld-link unavailable"
 
 

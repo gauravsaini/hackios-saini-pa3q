@@ -36,6 +36,73 @@ def _extract_c_function(src_text: str, func_name: str) -> str | None:
     return None
 
 
+def _strip_c_comments(text: str) -> str:
+    """Strip /* ... */ and // ... comments from C/C++ source for structural guard checks."""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def _verify_redwood_ufs_pa3q_guards(ufs_c: str) -> tuple[bool, str]:
+    """Verify ufs_darwin_place(), ufs_write, and ufs_native pa3q guards are actively coded."""
+    fn_place = _extract_c_function(ufs_c, "ufs_darwin_place")
+    if not fn_place:
+        return False, "failed to extract ufs_darwin_place() from redwood_ufs.c"
+    place_clean = _strip_c_comments(fn_place)
+    m_pa3q_place = re.search(
+        r'if\s*\(\s*redwood_platform_exact\s*\(\s*"pa3q"\s*\)\s*\)\s*\{[^}]*return\s*;',
+        place_clean,
+        re.S,
+    )
+    if not m_pa3q_place:
+        return False, "ufs_darwin_place() missing active if (redwood_platform_exact(\"pa3q\")) { return; } guard"
+    idx_redwood = place_clean.find('redwood_platform_is("redwood")')
+    idx_z3q = place_clean.find('redwood_platform_exact("z3q")')
+    if (idx_redwood >= 0 and m_pa3q_place.start() > idx_redwood) or (idx_z3q >= 0 and m_pa3q_place.start() > idx_z3q):
+        return False, "ufs_darwin_place() pa3q guard does not precede redwood/z3q branches"
+
+    fn_init = _extract_c_function(ufs_c, "redwood_ufs_init")
+    if not fn_init:
+        return False, "failed to extract redwood_ufs_init() from redwood_ufs.c"
+    init_clean = _strip_c_comments(fn_init)
+
+    m_write = re.search(
+        r'PE_parse_boot_argn\s*\(\s*"ufs_write".*?(?=PE_parse_boot_argn\s*\(\s*"ufs_native")',
+        init_clean,
+        re.S,
+    )
+    if not m_write:
+        return False, "failed to isolate ufs_write block inside redwood_ufs_init()"
+    write_blk = m_write.group(0)
+    m_pa3q_wr = re.search(
+        r'if\s*\(\s*redwood_platform_exact\s*\(\s*"pa3q"\s*\)\s*\)\s*\{[^}]*\}\s*else\s*\{',
+        write_blk,
+        re.S,
+    )
+    idx_offer = write_blk.find("write_part_plus_one")
+    if not m_pa3q_wr or idx_offer < 0 or m_pa3q_wr.start() > idx_offer:
+        return False, "redwood_ufs_init() ufs_write block missing if (redwood_platform_exact(\"pa3q\")) { ... } else { ... } guard before write_part_plus_one"
+
+    m_native = re.search(
+        r'PE_parse_boot_argn\s*\(\s*"ufs_native".*?(?=PE_parse_boot_argn\s*\(\s*"ufs_bench")',
+        init_clean,
+        re.S,
+    )
+    if not m_native:
+        return False, "failed to isolate ufs_native block inside redwood_ufs_init()"
+    native_blk = m_native.group(0)
+    m_nat_guard = re.search(
+        r'if\s*\(\s*!redwood_platform_is\s*\(\s*"redwood"\s*\)\s*&&\s*!redwood_platform_is\s*\(\s*"y2q"\s*\)\s*\)\s*\{[^}]*\}\s*else\s*\{',
+        native_blk,
+        re.S,
+    )
+    idx_probe = native_blk.find("ufshc_probe")
+    if not m_nat_guard or idx_probe < 0 or m_nat_guard.start() > idx_probe:
+        return False, "redwood_ufs_init() ufs_native block missing !redwood_platform_is(\"redwood\") && !redwood_platform_is(\"y2q\") guard before ufshc_probe"
+
+    return True, "ufs_darwin_place(), ufs_write, and ufs_native pa3q guards verified"
+
+
 def _run_platform_harness(repo_root: Path, dt_device_type: str | None, probe_expr: str) -> tuple[bool, str]:
     """Compile real redwood_platform_exact/redwood_platform_is/ufs_darwin_place from xnu/files/ and run."""
     input_c = (repo_root / "xnu/files/bsd/dev/redwood_input.c").read_text(encoding="utf-8", errors="replace")
@@ -76,6 +143,8 @@ static uint64_t ufs_darwin_first = 0, ufs_darwin_blocks = 0;
 {fn_is}
 {fn_place}
 int main(void) {{
+  ufs_darwin_first = 28904448ULL;
+  ufs_darwin_blocks = 33554427ULL;
   ufs_darwin_place();
   if (!({probe_expr})) {{
     fprintf(stderr, "assertion failed for dt=%s: first=%llu blocks=%llu\\n",
@@ -109,8 +178,9 @@ def f7_t1_01_redwood_input_supports_pa3q(ctx: RunContext) -> tuple[bool, str]:
 
 def f7_t1_02_redwood_ufs_refuses_z3q_sda38_on_pa3q(ctx: RunContext) -> tuple[bool, str]:
     ufs_text = (ctx.repo_root / "xnu/files/bsd/dev/redwood_ufs.c").read_text(encoding="utf-8", errors="replace")
-    if "pa3q" not in ufs_text:
-        return False, "Missing M3 artifact: explicit pa3q safety gate in xnu/files/bsd/dev/redwood_ufs.c"
+    ok_guard, msg_guard = _verify_redwood_ufs_pa3q_guards(ufs_text)
+    if not ok_guard:
+        return False, msg_guard
     return _run_platform_harness(
         ctx.repo_root,
         "pa3q",
@@ -125,10 +195,17 @@ def f7_t1_03_framebuffer_pa3q_gating_and_safety(ctx: RunContext) -> tuple[bool, 
     fb_text = fb_path.read_text(encoding="utf-8", errors="replace")
     if "pa3q" not in fb_text:
         return False, "Missing M3 artifact: pa3q display/safety gating in MiniIOMobileFramebuffer.cpp"
-    # Verify SM8250 MDSS double-buffer init remains gated on y2q so pa3q never touches SM8250 MDSS_BASE
-    if 'redwood_platform_is("y2q")' not in fb_text:
-        return False, "MiniIOMobileFramebuffer.cpp lost y2q MDSS gate"
-    return True, "MiniIOMobileFramebuffer.cpp has pa3q awareness and keeps SM8250 MDSS gated to y2q/z3q"
+    m_panel = re.search(r"panelInit\s*\([^)]*\)\s*\{.*", fb_text, re.S)
+    if not m_panel:
+        return False, "MiniIOMobileFramebuffer.cpp missing panelInit()"
+    panel_clean = _strip_c_comments(m_panel.group(0))
+    gate_idx = panel_clean.find('!redwood_platform_is("y2q")')
+    map_idx = panel_clean.find("ml_io_map(MDSS_BASE")
+    if gate_idx < 0 or map_idx < 0 or gate_idx >= map_idx:
+        return False, "MiniIOMobileFramebuffer.cpp panelInit() missing !redwood_platform_is(\"y2q\") gate before ml_io_map(MDSS_BASE, ...)"
+    if "panelClocks()" not in panel_clean or "gPanelPhys" not in panel_clean:
+        return False, "MiniIOMobileFramebuffer.cpp panelInit() appears incomplete/stubbed"
+    return True, "MiniIOMobileFramebuffer.cpp has pa3q awareness and guards MDSS_BASE in panelInit() to y2q/z3q"
 
 
 def f7_t1_04_xnu_redwood_patch_synchronized_with_pa3q(ctx: RunContext) -> tuple[bool, str]:
@@ -136,11 +213,19 @@ def f7_t1_04_xnu_redwood_patch_synchronized_with_pa3q(ctx: RunContext) -> tuple[
     if not patch_path.is_file():
         return False, f"Missing {patch_path}"
     patch_text = patch_path.read_text(encoding="utf-8", errors="replace")
-    if len(patch_text) < 1000 or "diff --git" not in patch_text:
-        return False, "xnu/redwood.patch is empty or not a valid git diff"
-    if "pa3q" not in patch_text:
-        return False, "Missing M3 artifact: xnu/redwood.patch does not include pa3q changes (out of sync with xnu/files/)"
-    return True, f"xnu/redwood.patch ({len(patch_text)} bytes) includes synchronized pa3q changes"
+    if len(patch_text) < 50000 or "diff --git" not in patch_text:
+        return False, f"xnu/redwood.patch is empty, stubbed, or not a valid full git diff ({len(patch_text)} bytes)"
+    required_hunks = [
+        ("BOOTSTRAP_TABLE_SIZE", "BOOTSTRAP_TABLE_SIZE"),
+        ("ARM_PGBYTES * 32", "ARM_PGBYTES * 32"),
+        ("0xFFFFFF", "0xFFFFFF Aff2 MPIDR mask"),
+        ("ml_choose_slow_core_partners", "ml_choose_slow_core_partners"),
+        ("pa3q", "pa3q"),
+    ]
+    missing = [label for tok, label in required_hunks if tok not in patch_text]
+    if missing or ("Aff2" not in patch_text and "Affinity0..2" not in patch_text):
+        return False, f"xnu/redwood.patch missing expected pa3q-era hunks: {missing or ['Aff2/Affinity0..2']}"
+    return True, f"xnu/redwood.patch ({len(patch_text)} bytes) includes synchronized pa3q-era hunks"
 
 
 def f7_t1_05_non_regression_z3q_y2q_redwood_platform_matching(ctx: RunContext) -> tuple[bool, str]:
@@ -168,6 +253,10 @@ def f7_t2_01_pa3q_never_matches_y2q_z3q_or_redwood(ctx: RunContext) -> tuple[boo
 
 
 def f7_t2_02_pa3q_never_selects_legacy_darwin_lba(ctx: RunContext) -> tuple[bool, str]:
+    ufs_text = (ctx.repo_root / "xnu/files/bsd/dev/redwood_ufs.c").read_text(encoding="utf-8", errors="replace")
+    ok_guard, msg_guard = _verify_redwood_ufs_pa3q_guards(ufs_text)
+    if not ok_guard:
+        return False, msg_guard
     return _run_platform_harness(
         ctx.repo_root,
         "pa3q",

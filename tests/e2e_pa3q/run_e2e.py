@@ -27,6 +27,7 @@ import test_f8_verification_apfs
 import test_f9_git_github
 import test_t3_pairwise
 import test_t4_scenarios
+import test_t5_adversarial
 
 
 ALL_TESTS: list[TestCase] = [
@@ -41,6 +42,7 @@ ALL_TESTS: list[TestCase] = [
     *test_f9_git_github.TESTS,
     *test_t3_pairwise.TESTS,
     *test_t4_scenarios.TESTS,
+    *test_t5_adversarial.TESTS,
 ]
 
 
@@ -50,17 +52,17 @@ def _feature_tokens(feature_str: str) -> set[str]:
 
 def _parse_tiers(raw: list[str] | None) -> set[int]:
     if not raw:
-        return {1, 2, 3, 4}
+        return {1, 2, 3, 4, 5}
     tiers: set[int] = set()
     for item in raw:
         for tok in item.split(","):
             t = tok.strip().lower()
             if t == "all":
-                return {1, 2, 3, 4}
-            if t in ("1", "2", "3", "4"):
+                return {1, 2, 3, 4, 5}
+            if t in ("1", "2", "3", "4", "5"):
                 tiers.add(int(t))
             else:
-                raise ValueError(f"Invalid --tier value: {tok!r} (expected 1,2,3,4,all)")
+                raise ValueError(f"Invalid --tier value: {tok!r} (expected 1,2,3,4,5,all)")
     return tiers
 
 
@@ -85,7 +87,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--tier",
         action="append",
-        help="Filter by tier {1,2,3,4,all}; repeatable or comma-separated (default: all)",
+        help="Filter by tier {1,2,3,4,5,all}; repeatable or comma-separated (default: all)",
     )
     ap.add_argument(
         "--feature",

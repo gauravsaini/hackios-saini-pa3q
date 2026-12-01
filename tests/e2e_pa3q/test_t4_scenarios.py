@@ -30,9 +30,9 @@ from harness import (
 )
 from test_f1_adb_capture import _run_inspect_isolated
 from test_f2_adb_probe import _run_device_shell_probe
-from test_f5_uefi_pa3qpkg import EDK2_SHIM_HEADER
+from test_f5_uefi_pa3qpkg import EDK2_SHIM_HEADER, verify_pa3q_devicebuild_prebuild
 from test_f6_packaging_safety import _prepare_mkxnuimg_ws
-from test_f7_xnu_gating import _extract_c_function
+from test_f7_xnu_gating import _extract_c_function, _verify_redwood_ufs_pa3q_guards
 
 
 def t4_01_live_s25_ultra_capture_probe_and_docs_workflow(ctx: RunContext) -> tuple[bool, str]:
@@ -226,59 +226,10 @@ def t4_02_full_pa3q_bootloader_and_packaging_pipeline(ctx: RunContext) -> tuple[
             if unguarded_cfg.returncode == 0 or "UNVERIFIED SM8750 configuration map" not in unguarded_cfg.combined:
                 return False, f"ConfigurationMapLib.c failed PA3Q_CONFIGMAP_VERIFIED guard: {unguarded_cfg.combined}"
 
-            # Empirically execute DeviceBuild.PlatformBuilder.PlatformPreBuild with stubbed edk2toolext
-            prebuild_probe = (
-                "import importlib.util, sys, types\n"
-                "from pathlib import Path\n"
-                "for name in ('edk2toolext','edk2toolext.environment','edk2toolext.environment.shell_environment',\n"
-                "'edk2toolext.environment.uefi_build','edk2toolext.invocables','edk2toolext.invocables.edk2_platform_build',\n"
-                "'edk2toolext.invocables.edk2_pr_eval','edk2toolext.invocables.edk2_setup','edk2toolext.invocables.edk2_update',\n"
-                "'edk2toolext.invocables.edk2_parse','edk2toollib','edk2toollib.utility_functions'):\n"
-                "  sys.modules[name] = types.ModuleType(name)\n"
-                "sys.modules['edk2toolext.environment.uefi_build'].UefiBuilder = type('UefiBuilder', (), {'__init__': lambda self: None})\n"
-                "sys.modules['edk2toolext.invocables.edk2_platform_build'].BuildSettingsManager = type('BuildSettingsManager', (), {})\n"
-                "sys.modules['edk2toolext.invocables.edk2_pr_eval'].PrEvalSettingsManager = type('PrEvalSettingsManager', (), {})\n"
-                "sys.modules['edk2toolext.invocables.edk2_setup'].SetupSettingsManager = type('SetupSettingsManager', (), {})\n"
-                "sys.modules['edk2toolext.invocables.edk2_setup'].RequiredSubmodule = lambda *a, **k: None\n"
-                "sys.modules['edk2toolext.invocables.edk2_update'].UpdateSettingsManager = type('UpdateSettingsManager', (), {})\n"
-                "sys.modules['edk2toolext.invocables.edk2_parse'].ParseSettingsManager = type('ParseSettingsManager', (), {})\n"
-                "sys.modules['edk2toollib.utility_functions'].RunCmd = lambda *a, **k: 0\n"
-                "spec = importlib.util.spec_from_file_location('devbuild_mod', sys.argv[1])\n"
-                "mod = importlib.util.module_from_spec(spec)\n"
-                "spec.loader.exec_module(mod)\n"
-                "root = Path(sys.argv[2])\n"
-                "empty_root = root / 'empty_uefi_root'\n"
-                "empty_root.mkdir(parents=True, exist_ok=True)\n"
-                "mod.CommonPlatform.WorkspaceRoot = str(empty_root)\n"
-                "pb = mod.PlatformBuilder()\n"
-                "class _Env:\n"
-                "  def __init__(self, d): self._d = d\n"
-                "  def GetValue(self, k): return self._d.get(k, '')\n"
-                "pb.env = _Env({})\n"
-                "try:\n"
-                "  pb.PlatformPreBuild()\n"
-                "  raise SystemExit('PlatformPreBuild did not fail on empty root/env')\n"
-                "except RuntimeError as exc:\n"
-                "  msg = str(exc)\n"
-                "  for req in ('PakalaPkg', 'Binaries/pa3q', 'pa3q.dtb', 'FD_BASE', 'FD_SIZE', 'FD_BLOCKS'):\n"
-                "    assert req in msg, f'missing {req} in {msg}'\n"
-                "(empty_root / 'Silicon/Qualcomm/PakalaPkg').mkdir(parents=True)\n"
-                "(empty_root / 'Binaries/pa3q').mkdir(parents=True)\n"
-                "(empty_root / 'Resources/DTBs').mkdir(parents=True)\n"
-                "(empty_root / 'Resources/DTBs/pa3q.dtb').write_bytes(b'dtb')\n"
-                "try:\n"
-                "  pb.PlatformPreBuild()\n"
-                "  raise SystemExit('PlatformPreBuild did not fail when FD_* unset')\n"
-                "except RuntimeError as exc:\n"
-                "  msg = str(exc)\n"
-                "  for req in ('FD_BASE', 'FD_SIZE', 'FD_BLOCKS'):\n"
-                "    assert req in msg, f'missing {req} in {msg}'\n"
-                "pb.env = _Env({'FD_BASE': '0xA0000000', 'FD_SIZE': '0x300000', 'FD_BLOCKS': '0x300'})\n"
-                "assert pb.PlatformPreBuild() == 0\n"
-            )
-            pb_res = run_cmd(["python3", "-c", prebuild_probe, str(devbuild_p), str(ws.path)], cwd=ws.path)
-            if pb_res.returncode != 0:
-                return False, f"DeviceBuild.py PlatformPreBuild runtime guard check failed: {pb_res.combined}"
+            # Empirically execute isolated DeviceBuild.py PlatformPreBuild (python3 -B, never touching REPO_ROOT)
+            ok_dev, msg_dev = verify_pa3q_devicebuild_prebuild(devbuild_p, ws)
+            if not ok_dev:
+                return False, msg_dev
 
         ws.copy_rel("common")
         _pre, fd, dtb = _prepare_mkxnuimg_ws(ws, fd_size)
@@ -373,6 +324,10 @@ def t4_03_cross_device_non_regression_and_ufs_safety(ctx: RunContext) -> tuple[b
     if "pa3q" not in input_c or "pa3q" not in ufs_c:
         return False, "Missing M3 pa3q support/safety gating in redwood_input.c / redwood_ufs.c"
 
+    ok_ufs, msg_ufs = _verify_redwood_ufs_pa3q_guards(ufs_c)
+    if not ok_ufs:
+        return False, msg_ufs
+
     fn_exact = _extract_c_function(input_c, "redwood_platform_exact")
     fn_is = _extract_c_function(input_c, "redwood_platform_is")
     fn_place = _extract_c_function(ufs_c, "ufs_darwin_place")
@@ -396,7 +351,7 @@ static uint64_t ufs_darwin_first = 0, ufs_darwin_blocks = 0;
 {fn_is}
 {fn_place}
 int main(void) {{
-  g_dt = "pa3q"; ufs_darwin_first = ufs_darwin_blocks = 0; ufs_darwin_place();
+  g_dt = "pa3q"; ufs_darwin_first = 28904448ULL; ufs_darwin_blocks = 33554427ULL; ufs_darwin_place();
   if (ufs_darwin_first != 0 || ufs_darwin_blocks != 0 || redwood_platform_is("y2q")) return 1;
   g_dt = "z3q"; ufs_darwin_first = ufs_darwin_blocks = 0; ufs_darwin_place();
   if (ufs_darwin_first != 28904448ULL || ufs_darwin_blocks != 33554427ULL || !redwood_platform_is("y2q")) return 2;
@@ -539,13 +494,16 @@ def t4_04_fault_tolerance_and_boundary_diagnostics(ctx: RunContext) -> tuple[boo
         efi_ws = ws.path / "xnuloader/loader.efi"
         if efi_ws.exists():
             efi_ws.unlink()
+        obj_ws = ws.path / "xnuloader/loader.obj"
+        if obj_ws.exists():
+            obj_ws.unlink()
         fake_bin = ws.path / "fake_bin"
         fake_bin.mkdir()
         stub = fake_bin / "lld-link"
         stub.write_text("#!/bin/sh\necho 'lld-link: disabled for negative test' >&2\nexit 127\n", encoding="utf-8")
         stub.chmod(0o755)
         lld_env = os.environ.copy()
-        for var in ("DEVICE", "XL_DEVICE", "KIND", "PAYLOAD_BASE"):
+        for var in ("DEVICE", "XL_DEVICE", "KIND", "PAYLOAD_BASE", "UEFI_TARGET"):
             lld_env.pop(var, None)
         lld_env["PATH"] = f"{fake_bin}:{lld_env.get('PATH', '')}"
         lld_env["LLD_LINK"] = "/nonexistent/lld-link"

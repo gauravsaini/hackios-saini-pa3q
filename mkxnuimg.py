@@ -29,18 +29,23 @@ REDWOOD_DEFAULTS = {
 }
 
 ap = argparse.ArgumentParser()
-ap.add_argument('--device', default=os.environ.get('DEVICE') or os.environ.get('XL_DEVICE') or '')
+ap.add_argument('--device', default=None)
 ap.add_argument('-p', '--payload')
 ap.add_argument('-o', '--output', default=None)
 ap.add_argument('--mode', default='RELEASE')
 args = ap.parse_args()
 
-device = (args.device or '').strip()
+env_device = os.environ.get('DEVICE', '').strip()
+env_xl_device = os.environ.get('XL_DEVICE', '').strip()
+device = (args.device if args.device is not None else (env_device or env_xl_device)).strip()
 uefi_target = os.environ.get('UEFI_TARGET', '').strip()
 conflict_err = None
-if device == 'pa3q' and uefi_target not in ('', 'pa3q'):
+if args.device is None and env_device and env_xl_device and env_device != env_xl_device:
+    conflict_err = f"conflicting DEVICE={env_device!r} and XL_DEVICE={env_xl_device!r}"
+    TARGET = device
+elif device and uefi_target and device != uefi_target:
     conflict_err = f"conflicting --device={device!r} and UEFI_TARGET={uefi_target!r}"
-    TARGET = 'pa3q'
+    TARGET = device
 else:
     TARGET = uefi_target or device or 'redwood'
 

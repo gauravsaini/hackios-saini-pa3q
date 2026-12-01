@@ -66,6 +66,7 @@ def f3_t1_02_pa3q_platform_c_syntax_valid(ctx: RunContext) -> tuple[bool, str]:
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f3_platc_") as ws:
         shim = ws.path / "test_plat.c"
         shim.write_text(
+            "#include <stddef.h>\n"
             "#include <stdint.h>\n"
             "typedef struct { uint32_t a; uint16_t b, c; uint8_t d[8]; } efi_guid;\n"
             "struct platform {\n"
@@ -75,10 +76,11 @@ def f3_t1_02_pa3q_platform_c_syntax_valid(ctx: RunContext) -> tuple[bool, str]:
             "  uint32_t timeout_scale, small_cores;\n"
             "  uint64_t fb_base, darwin_first, darwin_last;\n"
             "  efi_guid darwin_unique;\n"
+            "  const uint16_t *log_partition;\n"
             "};\n"
             f'#include "{plat_c}"\n'
             "int check_pa3q(void) {\n"
-            "  return platform_pa3q.cores == 8 && platform_pa3q.small_cores == 0x3f ? 0 : 1;\n"
+            "  return platform_pa3q.cores == 8 && platform_pa3q.small_cores == 0x3f && platform_pa3q.log_partition == NULL ? 0 : 1;\n"
             "}\n",
             encoding="utf-8",
         )
@@ -97,7 +99,11 @@ def f3_t1_03_common_build_pa3q_loader_step(ctx: RunContext) -> tuple[bool, str]:
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f3_bld_") as ws:
         ws.copy_rel("common")
         ws.copy_rel("xnuloader")
+        (ws.path / "xnuloader/loader.efi").unlink(missing_ok=True)
+        (ws.path / "xnuloader/loader.obj").unlink(missing_ok=True)
         env = env_with_lld()
+        for var in ("PAYLOAD_BASE", "LOADER_TARGET", "UEFI_TARGET", "DEVICE", "XL_DEVICE", "KIND", "LLD_LINK"):
+            env.pop(var, None)
         env["SKIP"] = "kernel images boot"
         res = run_cmd(["bash", str(ws.path / "common/build.sh"), "pa3q"], cwd=ws.path, env=env, timeout=60)
         if res.returncode != 0:
@@ -202,8 +208,12 @@ def f3_t2_02_build_pa3q_missing_inputs_explicit_error(ctx: RunContext) -> tuple[
         ws.copy_rel("common")
         ws.copy_rel("xnuloader")
         ws.copy_rel("mkxnuimg.py")
+        (ws.path / "xnuloader/loader.efi").unlink(missing_ok=True)
+        (ws.path / "xnuloader/loader.obj").unlink(missing_ok=True)
         # 1. Images step missing userland/ios165
         env1 = env_with_lld()
+        for var in ("PAYLOAD_BASE", "LOADER_TARGET", "UEFI_TARGET", "DEVICE", "XL_DEVICE", "KIND", "LLD_LINK", "THEOS"):
+            env1.pop(var, None)
         env1["SKIP"] = "kernel loader boot"
         r1 = run_cmd(["bash", str(ws.path / "common/build.sh"), "pa3q"], cwd=ws.path, env=env1)
         if r1.returncode == 0:
@@ -213,6 +223,8 @@ def f3_t2_02_build_pa3q_missing_inputs_explicit_error(ctx: RunContext) -> tuple[
 
         # 2. Boot step missing pa3q.dtb / SILICIUM_UEFI.fd must NOT silently succeed or produce out/pa3q-boot.img
         env2 = env_with_lld()
+        for var in ("PAYLOAD_BASE", "LOADER_TARGET", "UEFI_TARGET", "DEVICE", "XL_DEVICE", "KIND", "LLD_LINK", "THEOS", "UEFI_FD", "DTB", "FD_BASE", "FD_SIZE"):
+            env2.pop(var, None)
         env2["SKIP"] = "kernel images"
         r2 = run_cmd(["bash", str(ws.path / "common/build.sh"), "pa3q"], cwd=ws.path, env=env2)
         if r2.returncode == 0 or (ws.path / "out/pa3q-boot.img").exists():

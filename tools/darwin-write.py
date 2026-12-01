@@ -141,9 +141,10 @@ def check_adb_device():
     if not prod:
         return
     if prod == 'pa3q':
+        extra = '' if (DEVICE == 'z3q' and PARTN == 38) else ' (or z3q sda38)'
         raise Refused(
             "connected adb device is 'pa3q' (SM-S938B): pa3q has NO darwin partition and "
-            'reusing %s sda%d (or z3q sda38) is STRICTLY FORBIDDEN' % (DEVICE, PARTN)
+            'reusing %s sda%d%s is STRICTLY FORBIDDEN' % (DEVICE, PARTN, extra)
         )
     if prod != DEVICE:
         raise Refused('connected adb device is %r, refusing to apply %r (sda%d) partition assumptions' % (prod, DEVICE, PARTN))

@@ -74,18 +74,25 @@ def f2_t1_01_m1_probe_runs_under_shell_context(ctx: RunContext) -> tuple[bool, s
         ws.copy_rel("tools/android")
         (ws.path / "docs").mkdir(exist_ok=True)
         (ws.path / "logs").mkdir(exist_ok=True)
-        out_dir = ws.path / "out_probe"
-        out_dir.mkdir(exist_ok=True)
         env = env_with_lld()
-        env["PA3Q_OUT_DIR"] = str(out_dir)
-        env["OUT_DIR"] = str(out_dir)
+        env.pop("PA3Q_OUT_DIR", None)
+        env.pop("OUT_DIR", None)
         rel = script.relative_to(ctx.repo_root)
         res = run_cmd(["bash", str(ws.path / rel)], cwd=ws.path, env=env, timeout=45)
         if res.returncode != 0:
             return False, f"{rel} exited {res.returncode}: {res.combined[:400]}"
+        probe_file = ws.path / "logs/pa3q-inspect/probe.txt"
+        if not probe_file.is_file():
+            return False, f"{rel} did not produce {probe_file}"
+        probe_txt = probe_file.read_text(encoding="utf-8", errors="replace")
+        if "probe_mode=shell" in probe_txt:
+            return False, f"{rel} fell back to POSIX shell probe instead of freestanding ELF pa3q-probe.c:\n{probe_txt}"
+        for req in ("auxv pagesz=4096", "arch cntfrq_hz=19200000", "probe_result=PASS"):
+            if req not in probe_txt:
+                return False, f"logs/pa3q-inspect/probe.txt missing {req!r}:\n{probe_txt}"
     if "u:r:shell:s0" not in props["context"] or props["uid"] != "2000":
         return False, f"unexpected ADB shell context: uid={props['uid']} ctx={props['context']}"
-    return True, f"M1 /data/local/tmp probe executed cleanly under {props['context']}"
+    return True, f"M1 freestanding ELF /data/local/tmp probe executed cleanly under {props['context']}"
 
 
 def f2_t1_02_probe_verifies_8_oryon_cpus(ctx: RunContext) -> tuple[bool, str]:

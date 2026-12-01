@@ -46,6 +46,7 @@ def run_self_check(all_tests: list[TestCase], suite_dir: Path | None = None) -> 
     record(tier_counts[2] >= 45, "tier2_count", f"{tier_counts[2]} (minimum >= 45)")
     record(tier_counts[3] >= 9, "tier3_count", f"{tier_counts[3]} (minimum >= 9)")
     record(tier_counts[4] >= 5, "tier4_count", f"{tier_counts[4]} (minimum >= 5)")
+    record(tier_counts[5] >= 8, "tier5_count", f"{tier_counts[5]} (minimum >= 8)")
 
     # 2. Per-feature coverage thresholds
     missing_f = []

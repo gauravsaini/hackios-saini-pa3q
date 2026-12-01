@@ -33,9 +33,14 @@ from test_f5_uefi_pa3qpkg import (
     PA3Q_EPHEMERAL_MEMMAP_DEFINES,
     _parse_memory_map_declarations,
     _parse_memory_map_entries,
+    verify_pa3q_devicebuild_prebuild,
 )
 from test_f6_packaging_safety import _prepare_mkxnuimg_ws
-from test_f7_xnu_gating import _extract_c_function
+from test_f7_xnu_gating import (
+    _extract_c_function,
+    _strip_c_comments,
+    _verify_redwood_ufs_pa3q_guards,
+)
 
 
 def t3_01_f1_f2_capture_matches_live_probe(ctx: RunContext) -> tuple[bool, str]:
@@ -106,7 +111,11 @@ def t3_03_f3_f4_common_build_produces_matching_pa3q_efi(ctx: RunContext) -> tupl
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_t3_34_") as ws:
         ws.copy_rel("common")
         ws.copy_rel("xnuloader")
+        (ws.path / "xnuloader/loader.efi").unlink(missing_ok=True)
+        (ws.path / "xnuloader/loader.obj").unlink(missing_ok=True)
         env = env_with_lld()
+        for var in ("PAYLOAD_BASE", "LOADER_TARGET", "UEFI_TARGET", "DEVICE", "XL_DEVICE", "KIND", "LLD_LINK"):
+            env.pop(var, None)
         env["SKIP"] = "kernel images boot"
         res = run_cmd(["bash", str(ws.path / "common/build.sh"), "pa3q"], cwd=ws.path, env=env)
         if res.returncode != 0:
@@ -200,10 +209,11 @@ def t3_04_f4_f5_memory_map_and_loader_image_base_consistent(ctx: RunContext) -> 
             if b == loader_base:
                 return False, f"MemoryMapLib.c base {hex(b)} for {name!r} equals loader_base"
 
+    loader_end = loader_base + 0x10000
     entries = _parse_memory_map_entries(memmap_text)
     for name, base, size, mtype in entries:
-        if mtype == "Reserv" and base <= loader_base < base + size:
-            return False, f"xnuloader ImageBase {hex(loader_base)} overlaps numeric Reserv region {name}"
+        if mtype == "Reserv" and base < loader_end and loader_base < base + size:
+            return False, f"xnuloader ImageBase [{hex(loader_base)}..{hex(loader_end)}) overlaps numeric Reserv region {name} [{hex(base)}..{hex(base + size)})"
 
     _fd_name, mem_fd_base_expr, mem_fd_size_expr, _mem_fd_type = fd_decls[0]
     _pl_name, mem_pl_base_expr, mem_pl_size_expr, _mem_pl_type = payload_decls[0]
@@ -223,8 +233,8 @@ def t3_04_f4_f5_memory_map_and_loader_image_base_consistent(ctx: RunContext) -> 
             return False, f"pa3q.toml [uefi_fd] invalid base/size: {toml_data['uefi_fd']}"
         if fd_base in forbidden_sm8250 or fd_size in forbidden_sm8250:
             return False, f"pa3q.toml [uefi_fd] uses forbidden SM8250 value: {toml_data['uefi_fd']}"
-        if fd_base <= loader_base < fd_base + fd_size:
-            return False, f"xnuloader ImageBase {hex(loader_base)} overlaps [uefi_fd] [{hex(fd_base)}..{hex(fd_base + fd_size)})"
+        if fd_base < loader_end and loader_base < fd_base + fd_size:
+            return False, f"xnuloader ImageBase [{hex(loader_base)}..{hex(loader_end)}) overlaps [uefi_fd] [{hex(fd_base)}..{hex(fd_base + fd_size)})"
         if raw_fd_base and raw_fd_size:
             if normalize_hex(raw_fd_base) != fd_base or normalize_hex(raw_fd_size) != fd_size:
                 return False, f"pa3q.conf FD ({raw_fd_base}, {raw_fd_size}) != pa3q.toml ({hex(fd_base)}, {hex(fd_size)})"
@@ -252,16 +262,16 @@ def t3_04_f4_f5_memory_map_and_loader_image_base_consistent(ctx: RunContext) -> 
         for macro in ("$(FD_BASE)", "$(FD_SIZE)", "$(FD_BLOCKS)"):
             if macro not in fdf_text:
                 return False, f"pa3q.fdf missing parameterized FD macro {macro}"
-        devbuild_text = devbuild_path.read_text(encoding="utf-8", errors="replace")
-        for var in ("FD_BASE", "FD_SIZE", "FD_BLOCKS"):
-            if f'"{var}"' not in devbuild_text:
-                return False, f"DeviceBuild.py missing pre-build guard for {var}"
 
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_t3_45_") as ws:
         inc_dir = ws.path / "inc"
         (inc_dir / "Library").mkdir(parents=True)
         (inc_dir / "Library/MemoryMapLib.h").write_text(EDK2_SHIM_HEADER, encoding="utf-8")
         (inc_dir / "Library/ConfigurationMapLib.h").write_text("", encoding="utf-8")
+
+        ok_dev, msg_dev = verify_pa3q_devicebuild_prebuild(devbuild_path, ws)
+        if not ok_dev:
+            return False, msg_dev
 
         if "uefi_fd" not in toml_data:
             unguarded_mem = c_syntax_check([memmap_c], include_dirs=[inc_dir], cflags=["-Wall", "-Wextra"])
@@ -291,12 +301,17 @@ int main(void) {
       return 2;
     }
     int is_protected = (desc[i].MemoryType == Reserv) || (desc[i].Name && strcmp(desc[i].Name, "UEFI FD") == 0);
-    if (is_protected && desc[i].Address <= LOADER_IMAGE_BASE && LOADER_IMAGE_BASE < desc[i].Address + desc[i].Length) {
-      fprintf(stderr, "loader_base 0x%llx overlaps %s [0x%llx..0x%llx)\\n",
-              (unsigned long long)LOADER_IMAGE_BASE,
+    uint64_t reg_start = desc[i].Address;
+    uint64_t reg_end = reg_start + desc[i].Length;
+    uint64_t ldr_start = LOADER_IMAGE_BASE;
+    uint64_t ldr_end = LOADER_IMAGE_BASE + 0x10000ULL;
+    if (is_protected && reg_start < ldr_end && ldr_start < reg_end) {
+      fprintf(stderr, "loader [0x%llx..0x%llx) overlaps %s [0x%llx..0x%llx)\\n",
+              (unsigned long long)ldr_start,
+              (unsigned long long)ldr_end,
               desc[i].Name ? desc[i].Name : "<null>",
-              (unsigned long long)desc[i].Address,
-              (unsigned long long)(desc[i].Address + desc[i].Length));
+              (unsigned long long)reg_start,
+              (unsigned long long)reg_end);
       return 3;
     }
   }
@@ -341,12 +356,15 @@ def t3_05_f4_f6_pa3q_efi_to_xnup_to_android_img(ctx: RunContext) -> tuple[bool, 
 
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_t3_46_") as ws:
         _pre, fd, dtb = _prepare_mkxnuimg_ws(ws, fd_size)
+        (ws.path / "xnuloader/loader.efi").unlink(missing_ok=True)
+        (ws.path / "xnuloader/loader.obj").unlink(missing_ok=True)
         ws.copy_rel("common")
         ws.copy_rel("xl")
         ws.copy_rel("tools/darwin-write.py")
 
         build_env = env_with_lld()
-        build_env.pop("PAYLOAD_BASE", None)
+        for var in ("PAYLOAD_BASE", "LOADER_TARGET", "UEFI_TARGET", "DEVICE", "XL_DEVICE", "KIND", "LLD_LINK"):
+            build_env.pop(var, None)
         build_env["LOADER_TARGET"] = "PA3Q"
         b_res = run_cmd(
             ["bash", str(ws.path / "xnuloader/build.sh")],
@@ -482,6 +500,10 @@ def t3_07_f4_f7_loader_and_xnu_agree_on_pa3q_and_ufs_safety(ctx: RunContext) -> 
     if "platform_pa3q" not in loader_c or "pa3q" not in input_c or "pa3q" not in ufs_c:
         return False, "Missing M2/M3 pa3q definitions across loader.c, redwood_input.c, and redwood_ufs.c"
 
+    ok_ufs, msg_ufs = _verify_redwood_ufs_pa3q_guards(ufs_c)
+    if not ok_ufs:
+        return False, msg_ufs
+
     fn_exact = _extract_c_function(input_c, "redwood_platform_exact")
     fn_is = _extract_c_function(input_c, "redwood_platform_is")
     fn_place = _extract_c_function(ufs_c, "ufs_darwin_place")
@@ -519,8 +541,10 @@ static uint64_t ufs_darwin_first = 0, ufs_darwin_blocks = 0;
 {fn_is}
 {fn_place}
 int main(void) {{
+  ufs_darwin_first = 28904448ULL;
+  ufs_darwin_blocks = 33554427ULL;
   ufs_darwin_place();
-  return (redwood_platform_exact("pa3q") && !redwood_platform_is("y2q") && ufs_darwin_blocks == 0) ? 0 : 1;
+  return (redwood_platform_exact("pa3q") && !redwood_platform_is("y2q") && ufs_darwin_first == 0 && ufs_darwin_blocks == 0) ? 0 : 1;
 }}
 """
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_t3_47_") as ws:
@@ -553,7 +577,7 @@ def t3_08_f5_f7_uefi_panel_and_xnu_framebuffer_safety(ctx: RunContext) -> tuple[
     m_panel = re.search(r"panelInit\s*\([^)]*\)\s*\{.*", fb_txt, re.S)
     if not m_panel:
         return False, "MiniIOMobileFramebuffer.cpp missing panelInit()"
-    panel_body = m_panel.group(0)
+    panel_body = _strip_c_comments(m_panel.group(0))
     gate_idx = panel_body.find('!redwood_platform_is("y2q")')
     map_idx = panel_body.find("ml_io_map(MDSS_BASE")
     if gate_idx < 0 or map_idx < 0 or gate_idx >= map_idx:

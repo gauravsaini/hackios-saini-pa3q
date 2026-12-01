@@ -96,11 +96,17 @@ def f6_t1_01_mkxnuimg_pa3q_packs_valid_android_image_with_temp_inputs(ctx: RunCo
 
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f6_pack_") as ws:
         _pre, fd, dtb = _prepare_mkxnuimg_ws(ws, fd_size)
+        (ws.path / "xnuloader/loader.efi").unlink(missing_ok=True)
+        (ws.path / "xnuloader/loader.obj").unlink(missing_ok=True)
         # Build real PA3Q loader.efi & XNUP payload
+        b_env = env_with_lld()
+        for var in ("PAYLOAD_BASE", "UEFI_TARGET", "DEVICE", "XL_DEVICE", "KIND", "LLD_LINK"):
+            b_env.pop(var, None)
+        b_env["LOADER_TARGET"] = "PA3Q"
         b_res = run_cmd(
             ["bash", str(ws.path / "xnuloader/build.sh")],
             cwd=ws.path / "xnuloader",
-            env={**env_with_lld(), "LOADER_TARGET": "PA3Q"},
+            env=b_env,
         )
         if b_res.returncode != 0:
             return False, f"PA3Q loader build failed: {b_res.combined}"
@@ -120,6 +126,8 @@ def f6_t1_01_mkxnuimg_pa3q_packs_valid_android_image_with_temp_inputs(ctx: RunCo
 
         out_img = ws.path / "pa3q-boot.img"
         mk_env = os.environ.copy()
+        for var in ("DEVICE", "XL_DEVICE", "KIND"):
+            mk_env.pop(var, None)
         mk_env.update(
             {
                 "UEFI_TARGET": "pa3q",
@@ -158,9 +166,9 @@ def f6_t1_02_mkxnuimg_pa3q_refuses_silent_redwood_fallback(ctx: RunContext) -> t
 
         out_img = ws.path / "pa3q-bad.img"
         env = os.environ.copy()
+        for var in ("DEVICE", "XL_DEVICE", "KIND", "FD_BASE", "FD_SIZE", "PAYLOAD_BASE", "UEFI_FD", "DTB"):
+            env.pop(var, None)
         env["UEFI_TARGET"] = "pa3q"
-        env.pop("UEFI_FD", None)
-        env.pop("DTB", None)
         res = run_cmd(["python3", str(ws.path / "mkxnuimg.py"), "-o", str(out_img)], cwd=ws.path, env=env)
         if res.returncode == 0 or out_img.exists():
             return False, "SAFETY VIOLATION: mkxnuimg.py with UEFI_TARGET=pa3q silently fell back to prebuilt/uefi/redwood.dtb"

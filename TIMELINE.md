@@ -55,3 +55,12 @@
 1. **M5 Fixes**: Updated `tools/android/build.sh` to resolve `ld.lld` / Homebrew `lld@21` (`--ld-path`); updated `common/setup.sh` to use `find_lld_link` from `common/lib.sh` and refine `theos` output; enhanced `tools/android/pa3q-inspect.sh` (`ro.build.version.oneui`, `ro.product.cpu.pagesize.max`, `no_bionic_page_size_macro`, `getconf PAGESIZE`, Knox `pm --user 0`); updated `tests/e2e_pa3q/` to target `-s <serial>` explicitly and verify `f2fs-resize` + `logcat -d -b crash`.
 2. **Tests** (before → after): `tools/android/build.sh` fail → PASS (`f2fs-resize` runs rc=2 usage on `SM-S938B`, 0 crashes); `common/setup.sh` `lld-link` false negative → PASS; E2E `--self-check` 105 → 108 PASS; `--verify-remote` 108/108 PASS (`tools/apfs/run-tests.sh` PASS).
 3. **Files changed**: `tools/android/{build.sh,pa3q-inspect.sh}`, `common/setup.sh`, `tests/e2e_pa3q/{harness.py,self_check.py,test_f1_adb_capture.py,test_f2_adb_probe.py,test_f3_profile_build.py,test_t3_pairwise.py,test_t4_scenarios.py}`, `docs/PA3Q.md`, `TIMELINE.md`.
+
+## UPDATED ON : 2026-12-01
+
+### fix (2026-12-01) — M4-T5 Phase-2 Tier-5 hardening & mkxnuimg.py symmetric conflict fix
+
+1. **Bug & Isolation Fixes**: Made `mkxnuimg.py` `--device`/`DEVICE`/`XL_DEVICE` vs `UEFI_TARGET` conflict guard symmetric across all targets; fixed duplicate `(or z3q sda38)` wording in `tools/darwin-write.py`; added `python3 -B` to `tests/e2e_pa3q/run.sh` and removed repo `pa3qPkg/__pycache__`.
+2. **Tier 1–4 Hardening & Tier 5**: Hardened `F1`–`F7`, `T3_04` (full `[base, base+size)` interval overlap + isolated `PlatformPreBuild`), `T4_02` (6 individual `PlatformPreBuild` checks), stale `loader.{efi,obj}`/env pops, and XNU `ufs_write`/`ufs_native`/`panelInit`/`redwood.patch` checks; added `test_t5_adversarial.py` (`T5_01..T5_10`).
+3. **Tests** (before → after): E2E 108/108 (T1–T4) → 118/118 (T1–T5, `failed=0, errors=0, skipped=0`); `--self-check` 118 PASS.
+4. **Files changed**: `mkxnuimg.py`, `tools/darwin-write.py`, `tests/e2e_pa3q/*`, `docs/PA3Q.md`, `TIMELINE.md`.

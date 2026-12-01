@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 import re
+import shutil
 import tomllib
 
 from harness import (
@@ -406,14 +408,114 @@ def f5_t2_02_pa3qpkg_free_of_stray_z3q_identifiers(ctx: RunContext) -> tuple[boo
     return True, "pa3qPkg descriptors contain zero stray z3qPkg/z3q.fdf/3200 leftovers"
 
 
+def verify_pa3q_devicebuild_prebuild(devbuild_path: Path, ws: IsolatedWorkspace) -> tuple[bool, str]:
+    """Verify DeviceBuild.py PlatformPreBuild via AST and isolated python3 -B execution on all 6 inputs."""
+    devbuild_txt = devbuild_path.read_text(encoding="utf-8", errors="replace")
+    try:
+        dev_ast = ast.parse(devbuild_txt)
+    except SyntaxError as exc:
+        return False, f"DeviceBuild.py syntax error: {exc}"
+    prebuild_node = next(
+        (n for n in ast.walk(dev_ast) if isinstance(n, ast.FunctionDef) and n.name == "PlatformPreBuild"),
+        None,
+    )
+    if prebuild_node is None:
+        return False, "DeviceBuild.py missing PlatformPreBuild method"
+    prebuild_body = ast.get_source_segment(devbuild_txt, prebuild_node) or ""
+    for tok in ("FD_BASE", "FD_SIZE", "FD_BLOCKS", "PakalaPkg", "Binaries", "pa3q.dtb", "raise RuntimeError"):
+        if tok not in prebuild_body:
+            return False, f"DeviceBuild.py missing pre-build guard for {tok!r} in PlatformPreBuild"
+
+    iso_pkg = ws.path / "pa3qPkg_isolated"
+    iso_pkg.mkdir(parents=True, exist_ok=True)
+    iso_devbuild = iso_pkg / "DeviceBuild.py"
+    shutil.copy2(devbuild_path, iso_devbuild)
+
+    prebuild_probe = (
+        "import importlib.util, shutil, sys, types\n"
+        "from pathlib import Path\n"
+        "for name in ('edk2toolext','edk2toolext.environment','edk2toolext.environment.shell_environment',\n"
+        "'edk2toolext.environment.uefi_build','edk2toolext.invocables','edk2toolext.invocables.edk2_platform_build',\n"
+        "'edk2toolext.invocables.edk2_pr_eval','edk2toolext.invocables.edk2_setup','edk2toolext.invocables.edk2_update',\n"
+        "'edk2toolext.invocables.edk2_parse','edk2toollib','edk2toollib.utility_functions'):\n"
+        "  sys.modules[name] = types.ModuleType(name)\n"
+        "sys.modules['edk2toolext.environment.uefi_build'].UefiBuilder = type('UefiBuilder', (), {'__init__': lambda self: None})\n"
+        "sys.modules['edk2toolext.invocables.edk2_platform_build'].BuildSettingsManager = type('BuildSettingsManager', (), {})\n"
+        "sys.modules['edk2toolext.invocables.edk2_pr_eval'].PrEvalSettingsManager = type('PrEvalSettingsManager', (), {})\n"
+        "sys.modules['edk2toolext.invocables.edk2_setup'].SetupSettingsManager = type('SetupSettingsManager', (), {})\n"
+        "sys.modules['edk2toolext.invocables.edk2_setup'].RequiredSubmodule = lambda *a, **k: None\n"
+        "sys.modules['edk2toolext.invocables.edk2_update'].UpdateSettingsManager = type('UpdateSettingsManager', (), {})\n"
+        "sys.modules['edk2toolext.invocables.edk2_parse'].ParseSettingsManager = type('ParseSettingsManager', (), {})\n"
+        "sys.modules['edk2toollib.utility_functions'].RunCmd = lambda *a, **k: 0\n"
+        "spec = importlib.util.spec_from_file_location('devbuild_mod', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "root = Path(sys.argv[2])\n"
+        "class _Env:\n"
+        "  def __init__(self, d): self._d = d\n"
+        "  def GetValue(self, k): return self._d.get(k, '')\n"
+        "def _make_full(r):\n"
+        "  shutil.rmtree(r, ignore_errors=True)\n"
+        "  (r / 'Silicon/Qualcomm/PakalaPkg').mkdir(parents=True)\n"
+        "  (r / 'Binaries/pa3q').mkdir(parents=True)\n"
+        "  (r / 'Resources/DTBs').mkdir(parents=True)\n"
+        "  (r / 'Resources/DTBs/pa3q.dtb').write_bytes(b'dtb')\n"
+        "  return {'FD_BASE': '0xA0000000', 'FD_SIZE': '0x300000', 'FD_BLOCKS': '0x300'}\n"
+        "pb = mod.PlatformBuilder()\n"
+        "# 1. All 6 missing\n"
+        "r0 = root / 'pb_empty'\n"
+        "r0.mkdir(parents=True, exist_ok=True)\n"
+        "mod.CommonPlatform.WorkspaceRoot = str(r0)\n"
+        "pb.env = _Env({})\n"
+        "try:\n"
+        "  pb.PlatformPreBuild()\n"
+        "  raise SystemExit('PlatformPreBuild did not fail on empty root/env')\n"
+        "except RuntimeError as exc:\n"
+        "  msg = str(exc)\n"
+        "  for req in ('PakalaPkg', 'Binaries/pa3q', 'pa3q.dtb', 'FD_BASE', 'FD_SIZE', 'FD_BLOCKS'):\n"
+        "    assert req in msg, f'missing {req} in {msg}'\n"
+        "# 2. Each of the 6 missing individually while the other 5 are present\n"
+        "cases = [\n"
+        "  ('PakalaPkg', lambda r, e: shutil.rmtree(r / 'Silicon/Qualcomm/PakalaPkg')),\n"
+        "  ('Binaries/pa3q', lambda r, e: shutil.rmtree(r / 'Binaries/pa3q')),\n"
+        "  ('pa3q.dtb', lambda r, e: (r / 'Resources/DTBs/pa3q.dtb').unlink()),\n"
+        "  ('FD_BASE', lambda r, e: e.pop('FD_BASE')),\n"
+        "  ('FD_SIZE', lambda r, e: e.pop('FD_SIZE')),\n"
+        "  ('FD_BLOCKS', lambda r, e: e.pop('FD_BLOCKS')),\n"
+        "]\n"
+        "for label, mut in cases:\n"
+        "  rcase = root / f'pb_case_{label.replace(\"/\", \"_\")}'\n"
+        "  env_d = _make_full(rcase)\n"
+        "  mut(rcase, env_d)\n"
+        "  mod.CommonPlatform.WorkspaceRoot = str(rcase)\n"
+        "  pb.env = _Env(env_d)\n"
+        "  try:\n"
+        "    pb.PlatformPreBuild()\n"
+        "    raise SystemExit(f'PlatformPreBuild passed despite missing {label}')\n"
+        "  except RuntimeError as exc:\n"
+        "    assert label in str(exc), f'missing {label!r} in error: {exc}'\n"
+        "# 3. All 6 present -> passes\n"
+        "rfull = root / 'pb_full'\n"
+        "env_full = _make_full(rfull)\n"
+        "mod.CommonPlatform.WorkspaceRoot = str(rfull)\n"
+        "pb.env = _Env(env_full)\n"
+        "assert pb.PlatformPreBuild() == 0\n"
+    )
+    pb_res = run_cmd(["python3", "-B", "-c", prebuild_probe, str(iso_devbuild), str(ws.path)], cwd=ws.path)
+    if pb_res.returncode != 0:
+        return False, f"DeviceBuild.py PlatformPreBuild isolated check failed: {pb_res.combined}"
+    return True, "DeviceBuild.py PlatformPreBuild AST and 6 individual missing-input checks passed"
+
+
 def f5_t2_03_pa3q_toml_matches_pa3q_conf_fd_bounds(ctx: RunContext) -> tuple[bool, str]:
     pkg = _pa3q_pkg_dir(ctx.repo_root)
     toml_path = ctx.repo_root / "uefi/files/Resources/Configs/pa3q.toml"
     conf_path = ctx.repo_root / "common/devices/pa3q.conf"
     memmap_c = pkg / "Library/MemoryMapLib/MemoryMapLib.c"
+    configmap_c = pkg / "Library/ConfigurationMapLib/ConfigurationMapLib.c"
     fdf_path = pkg / "pa3q.fdf"
     devbuild_path = pkg / "DeviceBuild.py"
-    for p in (toml_path, conf_path, memmap_c, fdf_path, devbuild_path):
+    for p in (toml_path, conf_path, memmap_c, configmap_c, fdf_path, devbuild_path):
         if not p.is_file():
             return False, f"Missing artifact: {p}"
 
@@ -443,76 +545,105 @@ def f5_t2_03_pa3q_toml_matches_pa3q_conf_fd_bounds(ctx: RunContext) -> tuple[boo
         return False, f"MemoryMapLib.c expected single 'UEFI FD' declaration, found {fd_decls}"
     _fd_name, mem_fd_base_expr, mem_fd_size_expr, _mem_fd_type = fd_decls[0]
 
+    fdf_text = fdf_path.read_text(encoding="utf-8", errors="replace")
+    cfgmap_text = configmap_c.read_text(encoding="utf-8", errors="replace")
     forbidden_sm8250 = {0x9FC00000, 0x9FD00000, 0xF0000000}
 
-    if raw_fd_base and raw_fd_size:
-        fd_base = normalize_hex(raw_fd_base)
-        fd_size = normalize_hex(raw_fd_size)
-        if fd_base is None or fd_size is None or fd_base <= 0 or fd_size <= 0:
-            return False, f"pa3q.conf invalid FD_BASE/FD_SIZE: FD_BASE={raw_fd_base!r}, FD_SIZE={raw_fd_size!r}"
-        if fd_base in forbidden_sm8250:
-            return False, f"pa3q.conf uses forbidden SM8250 FD_BASE={fd_base:#x}"
-        if "uefi_fd" not in data:
-            return False, "pa3q.conf defines FD_BASE/FD_SIZE but pa3q.toml omits [uefi_fd]"
-        t_base = data["uefi_fd"].get("base")
-        t_size = data["uefi_fd"].get("size")
-        if (
-            isinstance(t_base, bool)
-            or isinstance(t_size, bool)
-            or not isinstance(t_base, int)
-            or not isinstance(t_size, int)
-            or t_base <= 0
-            or t_size <= 0
-        ):
-            return False, f"pa3q.toml [uefi_fd] invalid base/size: {data['uefi_fd']}"
-        if t_base != fd_base or t_size != fd_size:
-            return False, f"FD mismatch: pa3q.conf=({fd_base:#x},{fd_size:#x}) vs pa3q.toml=({t_base:#x},{t_size:#x})"
-        mem_b = normalize_hex(mem_fd_base_expr)
-        mem_s = normalize_hex(mem_fd_size_expr)
-        numeric_ok = mem_b == fd_base and mem_s == fd_size
-        symbolic_ok = (
-            "#ifndef PA3Q_MEMMAP_VERIFIED" in memmap_text
-            and mem_fd_base_expr == "PA3Q_FD_BASE"
-            and mem_fd_size_expr == "PA3Q_FD_SIZE"
-        )
-        if not (numeric_ok or symbolic_ok):
-            return False, f"MemoryMapLib.c 'UEFI FD' ({mem_fd_base_expr}, {mem_fd_size_expr}) does not match ({fd_base:#x}, {fd_size:#x})"
-        return True, f"pa3q.toml [uefi_fd], pa3q.conf, and MemoryMapLib.c agree on FD_BASE={fd_base:#x}, FD_SIZE={fd_size:#x}"
+    with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f5_t2_03_") as ws:
+        inc_dir = ws.path / "inc"
+        (inc_dir / "Library").mkdir(parents=True)
+        (inc_dir / "Library/MemoryMapLib.h").write_text(EDK2_SHIM_HEADER, encoding="utf-8")
+        (inc_dir / "Library/ConfigurationMapLib.h").write_text("", encoding="utf-8")
 
-    # pa3q.conf intentionally leaves FD_BASE/FD_SIZE empty as unverified.
-    if "uefi_fd" in data:
-        t_base = data["uefi_fd"].get("base")
-        t_size = data["uefi_fd"].get("size")
-        if (
-            isinstance(t_base, bool)
-            or isinstance(t_size, bool)
-            or not isinstance(t_base, int)
-            or not isinstance(t_size, int)
-            or t_base <= 0
-            or t_size <= 0
-        ):
-            return False, f"pa3q.toml [uefi_fd] invalid base/size: {data['uefi_fd']}"
-        if t_base in forbidden_sm8250:
-            return False, f"pa3q.toml [uefi_fd] uses forbidden SM8250 base: {t_base:#x}"
-        entries = _parse_memory_map_entries(memmap_text)
-        if not any(n == "UEFI FD" and b == t_base and s == t_size for n, b, s, _m in entries):
-            return False, f"pa3q.toml [uefi_fd] ({t_base:#x}, {t_size:#x}) not matched by MemoryMapLib.c 'UEFI FD'"
-        return True, f"pa3q.toml [uefi_fd] ({t_base:#x}, {t_size:#x}) matches MemoryMapLib.c (pa3q.conf empty)"
+        ok_dev, msg_dev = verify_pa3q_devicebuild_prebuild(devbuild_path, ws)
+        if not ok_dev:
+            return False, msg_dev
 
-    # Guarded unverified state across pa3q.toml, pa3q.conf, MemoryMapLib.c, pa3q.fdf, and DeviceBuild.py.
-    if "#[uefi_fd]" not in raw_toml or "UNVERIFIED" not in raw_toml or "uefiplat.cfg" not in raw_toml:
-        return False, "pa3q.toml omits [uefi_fd] without #[uefi_fd] / UNVERIFIED / uefiplat.cfg boundary markers"
-    if "#ifndef PA3Q_MEMMAP_VERIFIED" not in memmap_text or mem_fd_base_expr != "PA3Q_FD_BASE" or mem_fd_size_expr != "PA3Q_FD_SIZE":
-        return False, f"MemoryMapLib.c must guard unverified 'UEFI FD' symbolically as (PA3Q_FD_BASE, PA3Q_FD_SIZE), got ({mem_fd_base_expr!r}, {mem_fd_size_expr!r})"
-    fdf_text = fdf_path.read_text(encoding="utf-8", errors="replace")
-    for macro in ("$(FD_BASE)", "$(FD_SIZE)", "$(FD_BLOCKS)"):
-        if macro not in fdf_text:
-            return False, f"pa3q.fdf missing parameterized FD macro {macro}"
-    devbuild_text = devbuild_path.read_text(encoding="utf-8", errors="replace")
-    for var in ("FD_BASE", "FD_SIZE", "FD_BLOCKS"):
-        if f'"{var}"' not in devbuild_text:
-            return False, f"DeviceBuild.py missing pre-build guard for {var}"
-    return True, "pa3q.toml #[uefi_fd], pa3q.conf, MemoryMapLib.c, pa3q.fdf, and DeviceBuild.py consistently guard unverified SM8750 FD bounds"
+        if raw_fd_base and raw_fd_size:
+            fd_base = normalize_hex(raw_fd_base)
+            fd_size = normalize_hex(raw_fd_size)
+            if fd_base is None or fd_size is None or fd_base <= 0 or fd_size <= 0:
+                return False, f"pa3q.conf invalid FD_BASE/FD_SIZE: FD_BASE={raw_fd_base!r}, FD_SIZE={raw_fd_size!r}"
+            if fd_base in forbidden_sm8250:
+                return False, f"pa3q.conf uses forbidden SM8250 FD_BASE={fd_base:#x}"
+            if "uefi_fd" not in data:
+                return False, "pa3q.conf defines FD_BASE/FD_SIZE but pa3q.toml omits [uefi_fd]"
+            t_base = data["uefi_fd"].get("base")
+            t_size = data["uefi_fd"].get("size")
+            if (
+                isinstance(t_base, bool)
+                or isinstance(t_size, bool)
+                or not isinstance(t_base, int)
+                or not isinstance(t_size, int)
+                or t_base <= 0
+                or t_size <= 0
+            ):
+                return False, f"pa3q.toml [uefi_fd] invalid base/size: {data['uefi_fd']}"
+            if t_base != fd_base or t_size != fd_size:
+                return False, f"FD mismatch: pa3q.conf=({fd_base:#x},{fd_size:#x}) vs pa3q.toml=({t_base:#x},{t_size:#x})"
+            mem_b = normalize_hex(mem_fd_base_expr)
+            mem_s = normalize_hex(mem_fd_size_expr)
+            numeric_ok = mem_b == fd_base and mem_s == fd_size
+            symbolic_ok = (
+                "#ifndef PA3Q_MEMMAP_VERIFIED" in memmap_text
+                and mem_fd_base_expr == "PA3Q_FD_BASE"
+                and mem_fd_size_expr == "PA3Q_FD_SIZE"
+            )
+            if not (numeric_ok or symbolic_ok):
+                return False, f"MemoryMapLib.c 'UEFI FD' ({mem_fd_base_expr}, {mem_fd_size_expr}) does not match ({fd_base:#x}, {fd_size:#x})"
+            for macro in ("$(FD_BASE)", "$(FD_SIZE)", "$(FD_BLOCKS)"):
+                if macro not in fdf_text:
+                    return False, f"pa3q.fdf missing parameterized FD macro {macro}"
+            if "#ifndef PA3Q_CONFIGMAP_VERIFIED" in cfgmap_text:
+                unguarded_cfg = c_syntax_check([configmap_c], include_dirs=[inc_dir], cflags=["-Wall", "-Wextra"])
+                if unguarded_cfg.returncode == 0 or "UNVERIFIED SM8750 configuration map" not in unguarded_cfg.combined:
+                    return False, f"ConfigurationMapLib.c failed PA3Q_CONFIGMAP_VERIFIED guard: {unguarded_cfg.combined}"
+            return True, f"pa3q.toml [uefi_fd], pa3q.conf, MemoryMapLib.c, ConfigurationMapLib.c, pa3q.fdf, and DeviceBuild.py agree on FD_BASE={fd_base:#x}, FD_SIZE={fd_size:#x}"
+
+        # pa3q.conf intentionally leaves FD_BASE/FD_SIZE empty as unverified.
+        if "uefi_fd" in data:
+            t_base = data["uefi_fd"].get("base")
+            t_size = data["uefi_fd"].get("size")
+            if (
+                isinstance(t_base, bool)
+                or isinstance(t_size, bool)
+                or not isinstance(t_base, int)
+                or not isinstance(t_size, int)
+                or t_base <= 0
+                or t_size <= 0
+            ):
+                return False, f"pa3q.toml [uefi_fd] invalid base/size: {data['uefi_fd']}"
+            if t_base in forbidden_sm8250:
+                return False, f"pa3q.toml [uefi_fd] uses forbidden SM8250 base: {t_base:#x}"
+            entries = _parse_memory_map_entries(memmap_text)
+            if not any(n == "UEFI FD" and b == t_base and s == t_size for n, b, s, _m in entries):
+                return False, f"pa3q.toml [uefi_fd] ({t_base:#x}, {t_size:#x}) not matched by MemoryMapLib.c 'UEFI FD'"
+            for macro in ("$(FD_BASE)", "$(FD_SIZE)", "$(FD_BLOCKS)"):
+                if macro not in fdf_text:
+                    return False, f"pa3q.fdf missing parameterized FD macro {macro}"
+            if "#ifndef PA3Q_CONFIGMAP_VERIFIED" in cfgmap_text:
+                unguarded_cfg = c_syntax_check([configmap_c], include_dirs=[inc_dir], cflags=["-Wall", "-Wextra"])
+                if unguarded_cfg.returncode == 0 or "UNVERIFIED SM8750 configuration map" not in unguarded_cfg.combined:
+                    return False, f"ConfigurationMapLib.c failed PA3Q_CONFIGMAP_VERIFIED guard: {unguarded_cfg.combined}"
+            return True, f"pa3q.toml [uefi_fd] ({t_base:#x}, {t_size:#x}) matches MemoryMapLib.c, pa3q.fdf, DeviceBuild.py & ConfigurationMapLib.c (pa3q.conf empty)"
+
+        # Guarded unverified state across pa3q.toml, pa3q.conf, MemoryMapLib.c, ConfigurationMapLib.c, pa3q.fdf, and DeviceBuild.py.
+        if "#[uefi_fd]" not in raw_toml or "UNVERIFIED" not in raw_toml or "uefiplat.cfg" not in raw_toml:
+            return False, "pa3q.toml omits [uefi_fd] without #[uefi_fd] / UNVERIFIED / uefiplat.cfg boundary markers"
+        if "#ifndef PA3Q_MEMMAP_VERIFIED" not in memmap_text or mem_fd_base_expr != "PA3Q_FD_BASE" or mem_fd_size_expr != "PA3Q_FD_SIZE":
+            return False, f"MemoryMapLib.c must guard unverified 'UEFI FD' symbolically as (PA3Q_FD_BASE, PA3Q_FD_SIZE), got ({mem_fd_base_expr!r}, {mem_fd_size_expr!r})"
+        unguarded_mem = c_syntax_check([memmap_c], include_dirs=[inc_dir], cflags=["-Wall", "-Wextra"])
+        if unguarded_mem.returncode == 0 or "UNVERIFIED SM8750 memory map" not in unguarded_mem.combined:
+            return False, f"MemoryMapLib.c failed PA3Q_MEMMAP_VERIFIED guard: {unguarded_mem.combined}"
+        if "#ifndef PA3Q_CONFIGMAP_VERIFIED" not in cfgmap_text:
+            return False, "ConfigurationMapLib.c missing #ifndef PA3Q_CONFIGMAP_VERIFIED guard"
+        unguarded_cfg = c_syntax_check([configmap_c], include_dirs=[inc_dir], cflags=["-Wall", "-Wextra"])
+        if unguarded_cfg.returncode == 0 or "UNVERIFIED SM8750 configuration map" not in unguarded_cfg.combined:
+            return False, f"ConfigurationMapLib.c failed PA3Q_CONFIGMAP_VERIFIED guard: {unguarded_cfg.combined}"
+        for macro in ("$(FD_BASE)", "$(FD_SIZE)", "$(FD_BLOCKS)"):
+            if macro not in fdf_text:
+                return False, f"pa3q.fdf missing parameterized FD macro {macro}"
+    return True, "pa3q.toml #[uefi_fd], pa3q.conf, MemoryMapLib.c, ConfigurationMapLib.c, pa3q.fdf, and DeviceBuild.py consistently guard unverified SM8750 FD bounds"
 
 
 def f5_t2_04_uefi_apply_refuses_existing_musilicium(ctx: RunContext) -> tuple[bool, str]:

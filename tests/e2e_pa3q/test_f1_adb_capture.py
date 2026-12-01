@@ -31,7 +31,7 @@ def _run_inspect_isolated(
         return False, f"Missing M1 artifact: {script_src}", -1, ""
 
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f1_") as ws:
-        ws.copy_rel("tools/android/pa3q-inspect.sh")
+        ws.copy_rel("tools/android")
         if (ctx.repo_root / "common").is_dir():
             ws.copy_rel("common")
         (ws.path / "docs").mkdir(parents=True, exist_ok=True)
@@ -45,8 +45,8 @@ def _run_inspect_isolated(
             os.chmod(out_dir, 0o555)
 
         run_env = (env or os.environ).copy()
-        run_env.setdefault("PA3Q_OUT_DIR", str(out_dir))
-        run_env.setdefault("OUT_DIR", str(out_dir))
+        run_env.pop("PA3Q_OUT_DIR", None)
+        run_env.pop("OUT_DIR", None)
 
         cmd = ["bash", str(ws.path / "tools/android/pa3q-inspect.sh")]
         if pass_readonly_out_arg:
@@ -115,7 +115,9 @@ def f1_t1_01_inspect_runs_and_records_identity(ctx: RunContext) -> tuple[bool, s
     missing = [r for r in required if r.lower() not in blob.lower()]
     if missing:
         return False, f"pa3q-inspect.sh capture missing identity fields: {missing}"
-    return True, "pa3q-inspect.sh passed bash -n, exited 0, and recorded SM-S938B/pa3q/SM8750 identity"
+    if "probe_mode=shell" in blob or "auxv pagesz=4096" not in blob or "probe_result=PASS" not in blob:
+        return False, "pa3q-inspect.sh default capture fell back to shell probe or missed ELF auxv pagesz=4096 / probe_result=PASS"
+    return True, "pa3q-inspect.sh passed bash -n, exited 0, ran ELF probe, and recorded SM-S938B/pa3q/SM8750 identity"
 
 
 def f1_t1_02_capture_records_cpu_display_slots(ctx: RunContext) -> tuple[bool, str]:
@@ -168,7 +170,12 @@ def f1_t1_04_capture_records_lock_and_extractability(ctx: RunContext) -> tuple[b
     failed = [label for cond, label in checks if not cond]
     if failed:
         return False, f"capture missing lock/extractability details: {failed}"
-    return True, "capture recorded locked bootloader state and extractability boundaries"
+    f_sh, e_sh, rc_sh, b_sh = _run_inspect_isolated(ctx, args=["--shell-probe"])
+    if not f_sh:
+        return False, e_sh
+    if rc_sh != 0 or "probe_mode=shell" not in b_sh or "probe_result=PASS" not in b_sh:
+        return False, f"pa3q-inspect.sh --shell-probe failed or missed expected output (rc={rc_sh}): {b_sh[:400]}"
+    return True, "capture recorded locked bootloader state, extractability boundaries, and --shell-probe fallback"
 
 
 def f1_t1_05_docs_pa3q_matches_device_reality(ctx: RunContext) -> tuple[bool, str]:
