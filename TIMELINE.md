@@ -31,3 +31,11 @@
 1. **M4-T3 Fixes**: Reconciled `T3_04` with guarded SM8750 `pa3q.toml`/`MemoryMapLib.c`/`ConfigurationMapLib.c`/`pa3q.fdf`/`DeviceBuild.py`/`xnuloader` contracts (dynamic `/base:` parse, `#error` checks, compiled `GetMemoryMap()` non-overlap probe); replaced `T3_05` SM8250 fallbacks with synthetic `0xA0000000`/`0x300000`/`0xB0000000`, env isolation, and `xl`/`darwin-write.py` safety checks; hardened `T3_01` & `T3_06`–`T3_10`.
 2. **Tests** (before → after): E2E `--tier 3 --verify-remote` 9/10 → 10/10; `--tier 1,2,3 --verify-remote` 99/100 → 100/100; `--self-check` 105/105 PASS.
 3. **Files changed**: `tests/e2e_pa3q/test_t3_pairwise.py`, `TIMELINE.md`.
+
+## UPDATED ON : 2026-12-01
+
+### fix (2026-12-01) — M4-T4 E2E Tier 4 scenarios, PA3Q.md §5/§7 & 105/105 release gate
+
+1. **M4-T4 Fixes**: Reconciled `T4_02` with guarded SM8750 `pa3q.toml`/`pa3qPkg` contracts (synthetic `0xA0000000`/`0x300000`/`0xB0000000`, `MemoryMapLib.c`/`ConfigurationMapLib.c` `#error` checks, env isolation); fixed `T4_04` false-reason `mkxnuimg.py` payload pass + added FD size mismatch, `pa3q-inspect.sh` disconnected & `lld-link` checks; hardened `T4_01`, `T4_03` (`y2q`/`redwood`, dual-target `xnuloader`, `xl` A/B & `darwin-write.py` `sda38` refusal), `T4_05`, and `docs/PA3Q.md` §5/§7.
+2. **Tests** (before → after): E2E `--tier 4 --verify-remote` 4/5 (1 error) → 5/5; full `--verify-remote` 104/105 → 105/105 (`failed=0, errors=0, skipped=0`); `--self-check` 105/105 PASS.
+3. **Files changed**: `tests/e2e_pa3q/test_t4_scenarios.py`, `docs/PA3Q.md`, `TIMELINE.md`.
