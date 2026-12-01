@@ -184,6 +184,8 @@ def f7_t2_03_xnu_build_sh_missing_xnu_src_fails_cleanly(ctx: RunContext) -> tupl
         res = run_cmd(["bash", str(ws.path / "xnu-build.sh")], cwd=ws.path, env=env)
         if res.returncode == 0:
             return False, "xnu-build.sh exited 0 when XNU_SRC does not exist"
+        if "missing required external build inputs" not in res.combined or "MakeInc.def" not in res.combined:
+            return False, f"xnu-build.sh failed without expected missing-input/MakeInc.def diagnostic: {res.combined}"
     return True, f"xnu-build.sh failed cleanly (rc={res.returncode}) when XNU_SRC missing"
 
 
@@ -225,16 +227,6 @@ def f7_t2_04_speaker_guard_test_compiles_and_passes(ctx: RunContext) -> tuple[bo
 
 def f7_t2_05_loader_block_static_assert_abi_matches(ctx: RunContext) -> tuple[bool, str]:
     ufs_text = (ctx.repo_root / "xnu/files/bsd/dev/redwood_ufs.c").read_text(encoding="utf-8", errors="replace")
-    m = re.search(
-        r"(#define\s+BLOCK_MAGIC.*?_Static_assert\(__builtin_offsetof\(struct loader_block,\s*ask\)\s*==\s*128.*?\);)",
-        ufs_text,
-        re.S,
-    )
-    if not m:
-        return False, "could not extract struct loader_block + _Static_assert from redwood_ufs.c"
-    snippet = m.group(1)
-    # Remove ufs_darwin_place/static uint64_t inside if matched, keep defines & structs cleanly
-    # Actually extract from `struct loader_block_part` through `_Static_assert(...);` plus BLOCK_MAX_PARTS
     m2 = re.search(r"(struct loader_block_part\s*\{.*?_Static_assert\(__builtin_offsetof\(struct loader_block,\s*ask\)\s*==\s*128.*?\);)", ufs_text, re.S)
     if not m2:
         return False, "could not extract loader_block structs from redwood_ufs.c"

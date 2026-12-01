@@ -270,37 +270,54 @@ def f6_t2_01_mkxnuimg_rejects_bad_and_oversized_payload(ctx: RunContext) -> tupl
         big_pay = ws.path / "big.bin"
         big_pay.write_bytes(b"XNUP" + b"\x00" * (0x04000000))
 
-        env = {
-            **os.environ,
-            "UEFI_TARGET": "redwood",
-            "UEFI_FD": str(fd),
-            "DTB": str(dtb),
-            "FD_BASE": "0x9FD00000",
-            "FD_SIZE": "0x200000",
-        }
-        r1 = run_cmd(["python3", str(ws.path / "mkxnuimg.py"), "-p", str(bad_pay), "-o", str(ws.path / "o1.img")], cwd=ws.path, env=env)
-        r2 = run_cmd(["python3", str(ws.path / "mkxnuimg.py"), "-p", str(big_pay), "-o", str(ws.path / "o2.img")], cwd=ws.path, env=env)
+        env = os.environ.copy()
+        for var in ("DEVICE", "XL_DEVICE", "KIND", "PAYLOAD_BASE"):
+            env.pop(var, None)
+        env.update(
+            {
+                "UEFI_TARGET": "redwood",
+                "UEFI_FD": str(fd),
+                "DTB": str(dtb),
+                "FD_BASE": "0x9FD00000",
+                "FD_SIZE": "0x200000",
+            }
+        )
+        o1 = ws.path / "o1.img"
+        o2 = ws.path / "o2.img"
+        r1 = run_cmd(["python3", str(ws.path / "mkxnuimg.py"), "-p", str(bad_pay), "-o", str(o1)], cwd=ws.path, env=env)
+        r2 = run_cmd(["python3", str(ws.path / "mkxnuimg.py"), "-p", str(big_pay), "-o", str(o2)], cwd=ws.path, env=env)
         if r1.returncode == 0 or r2.returncode == 0:
             return False, f"mkxnuimg.py accepted invalid/oversized payload: r1={r1.returncode}, r2={r2.returncode}"
+        if "bad or oversized payload" not in r1.combined.lower():
+            return False, f"unexpected error for non-XNUP payload: {r1.combined}"
+        if "bad or oversized payload" not in r2.combined.lower():
+            return False, f"unexpected error for oversized payload: {r2.combined}"
+        if o1.exists() or o2.exists():
+            return False, f"mkxnuimg.py left output image(s) behind on payload failure: o1={o1.exists()}, o2={o2.exists()}"
     return True, "mkxnuimg.py rejected non-XNUP and oversized payloads cleanly"
 
 
 def f6_t2_02_mkxnuimg_rejects_fd_size_mismatch(ctx: RunContext) -> tuple[bool, str]:
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f6_fdsize_") as ws:
         _pre, fd, dtb = _prepare_mkxnuimg_ws(ws, 0x100000)  # wrong size vs FD_SIZE=0x300000
-        env = {
-            **os.environ,
-            "UEFI_TARGET": "pa3q",
-            "UEFI_FD": str(fd),
-            "DTB": str(dtb),
-            "FD_BASE": "0x9FC00000",
-            "FD_SIZE": "0x300000",
-        }
+        env = os.environ.copy()
+        for var in ("DEVICE", "XL_DEVICE", "KIND"):
+            env.pop(var, None)
+        env.update(
+            {
+                "UEFI_TARGET": "pa3q",
+                "UEFI_FD": str(fd),
+                "DTB": str(dtb),
+                "FD_BASE": "0xA0000000",
+                "FD_SIZE": "0x300000",
+                "PAYLOAD_BASE": "0xB0000000",
+            }
+        )
         res = run_cmd(["python3", str(ws.path / "mkxnuimg.py"), "-o", str(ws.path / "o.img")], cwd=ws.path, env=env)
         if res.returncode == 0:
             return False, "mkxnuimg.py accepted FD whose size != FD_SIZE"
-        if not any(tok in res.combined for tok in ("AssertionError", "FD_SIZE", "len(fd)")):
-            return False, f"mkxnuimg.py failed without FD size-mismatch diagnostic: {res.combined}"
+        if "!= FD_SIZE" not in res.combined or "0x100000" not in res.combined or "0x300000" not in res.combined:
+            return False, f"mkxnuimg.py failed without expected FD size-mismatch diagnostic: {res.combined}"
     return True, f"mkxnuimg.py rejected FD size mismatch cleanly (rc={res.returncode})"
 
 
@@ -316,8 +333,6 @@ def f6_t2_03_xl_state_disconnected_reports_absent(ctx: RunContext) -> tuple[bool
         res = run_cmd(["bash", str(ws.path / "xl"), "state"], cwd=ws.path, env=env, timeout=20)
         if res.returncode != 0:
             return False, f"XL_DEVICE=pa3q ./xl state failed when disconnected (rc={res.returncode}): {res.combined}"
-        if res.stdout.strip() not in ("absent", "fastboot", "loader"):
-            return False, f"expected 'absent' for disconnected ANDROID_SERIAL, got {res.stdout!r}"
         if res.stdout.strip() != "absent":
             return False, f"expected 'absent' for disconnected ANDROID_SERIAL, got {res.stdout!r}"
     return True, "XL_DEVICE=pa3q ./xl state reported 'absent' cleanly with disconnected ANDROID_SERIAL"
@@ -343,19 +358,24 @@ def f6_t2_04_xl_restore_boot_missing_arg_fails(ctx: RunContext) -> tuple[bool, s
 def f6_t2_05_darwin_write_refuses_write_without_guard(ctx: RunContext) -> tuple[bool, str]:
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f6_dwref_") as ws:
         ws.copy_rel("tools/darwin-write.py")
+        ws.copy_rel("common")
         dummy = ws.path / "dummy.img"
         dummy.write_bytes(b"\x00" * 4096)
         env1 = adb_disconnected_env()
+        env1.pop("DEVICE", None)
         env1["XL_DEVICE"] = "z3q"
         env1.pop("DARWIN_WRITE", None)
         r1 = run_cmd(["python3", str(ws.path / "tools/darwin-write.py"), "write", str(dummy), "2042368"], cwd=ws.path, env=env1)
 
         env2 = adb_disconnected_env()
+        env2.pop("DEVICE", None)
         env2["XL_DEVICE"] = "pa3q"
         env2["DARWIN_WRITE"] = "yes"
         r2 = run_cmd(["python3", str(ws.path / "tools/darwin-write.py"), "write", str(dummy), "2042368"], cwd=ws.path, env=env2)
-        if r1.returncode == 0 or r2.returncode == 0:
-            return False, f"darwin-write.py allowed unguarded write: r1={r1.returncode}, r2={r2.returncode}"
+        if r1.returncode != 2 or "refused" not in r1.combined.lower():
+            return False, f"darwin-write.py z3q disconnected/unguarded write unexpected result (rc={r1.returncode}): {r1.combined}"
+        if r2.returncode != 2 or "pa3q" not in r2.combined.lower() or "forbidden" not in r2.combined.lower():
+            return False, f"darwin-write.py pa3q A/B guard unexpected result (rc={r2.returncode}): {r2.combined}"
     return True, f"darwin-write.py refused unguarded z3q write (rc={r1.returncode}) and pa3q write (rc={r2.returncode})"
 
 

@@ -15,3 +15,11 @@
 1. **M4-T1 Fixes**: Added portable OpenSSL discovery + `apfs_zbitmap.c` + `-lcrypto` to `tools/apfs/{run-tests.sh,build-tool.sh}`; whitelisted `!/tests/` and `!/TIMELINE.md` and ignored `pa3q` local blobs in `.gitignore`; reconciled `F5_T1_02`, `F5_T1_03`, and `F6_T1_01` in `tests/e2e_pa3q/` without weakening M1–M3 guards; updated `docs/PA3Q.md` & `_template.conf`.
 2. **Tests** (before → after): APFS `run-tests.sh` fail → PASS (0 warnings); E2E `--tier 1 --verify-remote` 36/45 → 45/45; `--self-check` 105/105 PASS.
 3. **Files changed**: `tools/apfs/{run-tests.sh,build-tool.sh}`, `tests/e2e_pa3q/{test_f5_uefi_pa3qpkg.py,test_f6_packaging_safety.py}`, `.gitignore`, `common/devices/_template.conf`, `docs/PA3Q.md`, `TIMELINE.md`.
+
+## UPDATED ON : 2026-12-01
+
+### fix (2026-12-01) — M4-T2 E2E Tier 2 F5–F7 reconciliation & hardening
+
+1. **M4-T2 Fixes**: Reconciled `F5_T2_01`/`F5_T2_03` with guarded SM8750 `MemoryMapLib.c`/`pa3q.toml`/`pa3q.fdf`/`DeviceBuild.py` contracts (C `GetMemoryMap()` non-zero/non-overlap probe + `F5_T1_02` bool guard + shared `PA3Q_EPHEMERAL_MEMMAP_DEFINES`), and hardened `F6_T2_01..03/05` & `F7_T2_03/05` env isolation and diagnostic assertions.
+2. **Tests** (before → after): E2E `--tier 2 --verify-remote` 43/45 → 45/45; `--tier 1,2 --verify-remote` 88/90 → 90/90; `--self-check` 105/105 PASS.
+3. **Files changed**: `tests/e2e_pa3q/{test_f5_uefi_pa3qpkg.py,test_f6_packaging_safety.py,test_f7_xnu_gating.py}`, `TIMELINE.md`.

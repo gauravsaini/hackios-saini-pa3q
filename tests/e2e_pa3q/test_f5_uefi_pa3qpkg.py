@@ -11,6 +11,7 @@ from harness import (
     IsolatedWorkspace,
     RunContext,
     TestCase,
+    c_compile_and_run,
     c_syntax_check,
     normalize_hex,
     run_cmd,
@@ -44,6 +45,33 @@ typedef struct {
   ARM_MEMORY_ATTRIBUTE ArmAttribute;
 } EFI_MEMORY_REGION_DESCRIPTOR;
 """
+
+
+PA3Q_EPHEMERAL_MEMMAP_DEFINES = [
+    "PA3Q_MEMMAP_VERIFIED=1",
+    "PA3Q_GUNYAH_HYP_SIZE=0x1000",
+    "PA3Q_XBL_DTLOG_SIZE=0x1000",
+    "PA3Q_AOP_IMG_SIZE=0x1000",
+    "PA3Q_AOP_CMDDB_SIZE=0x1000",
+    "PA3Q_AOP_TME_SIZE=0x1000",
+    "PA3Q_SMEM_SIZE=0x1000",
+    "PA3Q_TUIVM_DUMP_SIZE=0x1000",
+    "PA3Q_TUIVM_SIZE=0x1000",
+    "PA3Q_FD_BASE=0xA0000000",
+    "PA3Q_FD_SIZE=0x1000",
+    "PA3Q_PAYLOAD_BASE=0xB0000000",
+    "PA3Q_PAYLOAD_SIZE=0x1000",
+    "PA3Q_IMEM_SIZE=0x1000",
+    "PA3Q_UFSHC_SIZE=0x1000",
+    "PA3Q_EUD_SIZE=0x1000",
+    "PA3Q_SSUSB_SIZE=0x1000",
+    "PA3Q_MDSS_SIZE=0x1000",
+    "PA3Q_GIC_SIZE=0x1000",
+    "PA3Q_SPMI_SIZE=0x1000",
+    "PA3Q_TLMM_SIZE=0x1000",
+    "PA3Q_SMMU_SIZE=0x1000",
+    "PA3Q_TIMER_SIZE=0x1000",
+]
 
 
 def _pa3q_pkg_dir(repo_root: Path) -> Path:
@@ -120,7 +148,14 @@ def f5_t1_02_pa3q_toml_parses_with_required_sections(ctx: RunContext) -> tuple[b
     if "uefi_fd" in data:
         base = data["uefi_fd"].get("base")
         size = data["uefi_fd"].get("size")
-        if not isinstance(base, int) or not isinstance(size, int) or base <= 0 or size <= 0:
+        if (
+            isinstance(base, bool)
+            or isinstance(size, bool)
+            or not isinstance(base, int)
+            or not isinstance(size, int)
+            or base <= 0
+            or size <= 0
+        ):
             return False, f"pa3q.toml [uefi_fd] invalid base/size: {data['uefi_fd']}"
         if base in (0x9FC00000, 0x9FD00000, 0xF0000000):
             return False, f"pa3q.toml [uefi_fd] uses forbidden SM8250/redwood base: {hex(base)}"
@@ -136,32 +171,6 @@ def f5_t1_03_memorymaplib_compiles_and_reserves_sm8750_windows(ctx: RunContext) 
         return False, f"Missing M2 artifact: {memmap_c}"
     text = memmap_c.read_text(encoding="utf-8", errors="replace")
 
-    ephemeral_defines = [
-        "PA3Q_MEMMAP_VERIFIED=1",
-        "PA3Q_GUNYAH_HYP_SIZE=0x1000",
-        "PA3Q_XBL_DTLOG_SIZE=0x1000",
-        "PA3Q_AOP_IMG_SIZE=0x1000",
-        "PA3Q_AOP_CMDDB_SIZE=0x1000",
-        "PA3Q_AOP_TME_SIZE=0x1000",
-        "PA3Q_SMEM_SIZE=0x1000",
-        "PA3Q_TUIVM_DUMP_SIZE=0x1000",
-        "PA3Q_TUIVM_SIZE=0x1000",
-        "PA3Q_FD_BASE=0xA0000000",
-        "PA3Q_FD_SIZE=0x1000",
-        "PA3Q_PAYLOAD_BASE=0xB0000000",
-        "PA3Q_PAYLOAD_SIZE=0x1000",
-        "PA3Q_IMEM_SIZE=0x1000",
-        "PA3Q_UFSHC_SIZE=0x1000",
-        "PA3Q_EUD_SIZE=0x1000",
-        "PA3Q_SSUSB_SIZE=0x1000",
-        "PA3Q_MDSS_SIZE=0x1000",
-        "PA3Q_GIC_SIZE=0x1000",
-        "PA3Q_SPMI_SIZE=0x1000",
-        "PA3Q_TLMM_SIZE=0x1000",
-        "PA3Q_SMMU_SIZE=0x1000",
-        "PA3Q_TIMER_SIZE=0x1000",
-    ]
-
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f5_mem_") as ws:
         inc_dir = ws.path / "inc"
         (inc_dir / "Library").mkdir(parents=True)
@@ -174,7 +183,7 @@ def f5_t1_03_memorymaplib_compiles_and_reserves_sm8750_windows(ctx: RunContext) 
         syn = c_syntax_check(
             [memmap_c],
             include_dirs=[inc_dir],
-            defines=ephemeral_defines,
+            defines=PA3Q_EPHEMERAL_MEMMAP_DEFINES,
             cflags=["-Wall", "-Wextra", "-Werror"],
         )
         if syn.returncode != 0:
@@ -246,10 +255,42 @@ def f5_t2_01_memorymaplib_nonzero_and_nonoverlapping(ctx: RunContext) -> tuple[b
     memmap_c = _pa3q_pkg_dir(ctx.repo_root) / "Library/MemoryMapLib/MemoryMapLib.c"
     if not memmap_c.is_file():
         return False, f"Missing M2 artifact: {memmap_c}"
-    entries = _parse_memory_map_entries(memmap_c.read_text(encoding="utf-8", errors="replace"))
-    if not entries:
-        return False, "no gMemoryDescriptor entries parsed"
-    for name, base, size, _ in entries:
+    text = memmap_c.read_text(encoding="utf-8", errors="replace")
+
+    decls = _parse_memory_map_declarations(text)
+    if len(decls) < 18:
+        return False, f"expected >= 18 gMemoryDescriptor declarations in MemoryMapLib.c, got {len(decls)}"
+
+    seen_names: set[str] = set()
+    seen_bases: set[int] = set()
+    forbidden_sm8250 = {0x9FC00000, 0x9FD00000, 0xF0000000}
+    for name, base_expr, size_expr, _mtype in decls:
+        if name in seen_names:
+            return False, f"duplicate region name in MemoryMapLib.c: {name!r}"
+        seen_names.add(name)
+
+        b = normalize_hex(base_expr)
+        if b is not None:
+            if b == 0:
+                return False, f"raw zero base for region {name!r}: {base_expr!r}"
+            if b in forbidden_sm8250:
+                return False, f"forbidden SM8250 base literal {hex(b)} for region {name!r}"
+            if b in seen_bases:
+                return False, f"duplicate numeric base {hex(b)} for region {name!r}"
+            seen_bases.add(b)
+        elif not re.fullmatch(r"PA3Q_[A-Z0-9_]+_BASE", base_expr):
+            return False, f"unexpected symbolic base expression for {name!r}: {base_expr!r}"
+
+        s = normalize_hex(size_expr)
+        if s is not None:
+            if s <= 0:
+                return False, f"zero/invalid numeric size for region {name!r}: {size_expr!r}"
+        elif not re.fullmatch(r"PA3Q_[A-Z0-9_]+_SIZE", size_expr):
+            return False, f"unexpected symbolic size expression for {name!r}: {size_expr!r}"
+
+    # Verify any numeric-literal entries present (including future full-numeric mode) are non-zero and non-overlapping.
+    entries = _parse_memory_map_entries(text)
+    for name, _base, size, _ in entries:
         if size <= 0:
             return False, f"zero/invalid length for region {name!r}: {size}"
     sorted_e = sorted(entries, key=lambda x: (x[1], x[1] + x[2]))
@@ -258,7 +299,96 @@ def f5_t2_01_memorymaplib_nonzero_and_nonoverlapping(ctx: RunContext) -> tuple[b
         n2, b2, _s2, _ = sorted_e[i + 1]
         if b1 + s1 > b2:
             return False, f"memory map overlap: {n1} [{hex(b1)}..{hex(b1+s1)}) vs {n2} [{hex(b2)}..)"
-    return True, f"all {len(entries)} MemoryMapLib regions have non-zero size and zero overlaps"
+
+    probe_c = """\
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "MemoryMapLib.c"
+
+typedef struct {
+  const char *name;
+  uint64_t addr;
+  uint64_t len;
+} Region;
+
+static int cmp_region(const void *a, const void *b) {
+  const Region *ra = (const Region *)a;
+  const Region *rb = (const Region *)b;
+  if (ra->addr < rb->addr) return -1;
+  if (ra->addr > rb->addr) return 1;
+  if (ra->len < rb->len) return -1;
+  if (ra->len > rb->len) return 1;
+  return 0;
+}
+
+int main(void) {
+  EFI_MEMORY_REGION_DESCRIPTOR *desc = NULL;
+  UINT8 count = 0;
+  GetMemoryMap(&desc, &count);
+  if (desc == NULL || count != EXPECTED_COUNT) {
+    fprintf(stderr, "unexpected count=%u expected=%d\\n", (unsigned)count, EXPECTED_COUNT);
+    return 1;
+  }
+  Region *regs = calloc(count, sizeof(Region));
+  if (!regs) return 2;
+  for (UINT8 i = 0; i < count; i++) {
+    if (desc[i].Address == 0 || desc[i].Length == 0) {
+      fprintf(stderr, "zero Address/Length at %s (addr=0x%llx len=0x%llx)\\n",
+              desc[i].Name ? desc[i].Name : "<null>",
+              (unsigned long long)desc[i].Address,
+              (unsigned long long)desc[i].Length);
+      free(regs);
+      return 3;
+    }
+    if (desc[i].Address + desc[i].Length < desc[i].Address) {
+      fprintf(stderr, "uint64 overflow at %s\\n", desc[i].Name ? desc[i].Name : "<null>");
+      free(regs);
+      return 4;
+    }
+    regs[i].name = desc[i].Name;
+    regs[i].addr = desc[i].Address;
+    regs[i].len = desc[i].Length;
+  }
+  qsort(regs, count, sizeof(Region), cmp_region);
+  for (UINT8 i = 0; i + 1 < count; i++) {
+    if (regs[i].addr + regs[i].len > regs[i + 1].addr) {
+      fprintf(stderr, "overlap: %s [0x%llx..0x%llx) vs %s [0x%llx..)\\n",
+              regs[i].name,
+              (unsigned long long)regs[i].addr,
+              (unsigned long long)(regs[i].addr + regs[i].len),
+              regs[i + 1].name,
+              (unsigned long long)regs[i + 1].addr);
+      free(regs);
+      return 5;
+    }
+  }
+  free(regs);
+  return 0;
+}
+"""
+    with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f5_t2_mem_") as ws:
+        inc_dir = ws.path / "inc"
+        (inc_dir / "Library").mkdir(parents=True)
+        (inc_dir / "Library/MemoryMapLib.h").write_text(EDK2_SHIM_HEADER, encoding="utf-8")
+
+        unguarded = c_syntax_check([memmap_c], include_dirs=[inc_dir], cflags=["-Wall", "-Wextra"])
+        if unguarded.returncode == 0 or "UNVERIFIED SM8750 memory map" not in unguarded.combined:
+            return False, f"MemoryMapLib.c failed to enforce fail-closed PA3Q_MEMMAP_VERIFIED guard: {unguarded.combined}"
+
+        ok, comp, run_res = c_compile_and_run(
+            probe_c,
+            ws.path,
+            include_dirs=[inc_dir, memmap_c.parent],
+            defines=[*PA3Q_EPHEMERAL_MEMMAP_DEFINES, f"EXPECTED_COUNT={len(decls)}"],
+            cflags=["-Werror"],
+        )
+        if comp.returncode != 0:
+            return False, f"MemoryMapLib.c C probe compile failed: {comp.combined}"
+        if not ok or run_res is None:
+            return False, f"MemoryMapLib.c GetMemoryMap() probe failed: {run_res.combined if run_res else 'no run'}"
+
+    return True, f"MemoryMapLib.c enforces guard, declares {len(decls)} valid regions, and GetMemoryMap() passes non-zero/non-overlap probe"
 
 
 def f5_t2_02_pa3qpkg_free_of_stray_z3q_identifiers(ctx: RunContext) -> tuple[bool, str]:
@@ -277,32 +407,112 @@ def f5_t2_02_pa3qpkg_free_of_stray_z3q_identifiers(ctx: RunContext) -> tuple[boo
 
 
 def f5_t2_03_pa3q_toml_matches_pa3q_conf_fd_bounds(ctx: RunContext) -> tuple[bool, str]:
+    pkg = _pa3q_pkg_dir(ctx.repo_root)
     toml_path = ctx.repo_root / "uefi/files/Resources/Configs/pa3q.toml"
     conf_path = ctx.repo_root / "common/devices/pa3q.conf"
-    memmap_c = _pa3q_pkg_dir(ctx.repo_root) / "Library/MemoryMapLib/MemoryMapLib.c"
-    if not toml_path.is_file() or not conf_path.is_file():
-        return False, f"Missing artifact(s): toml={toml_path.is_file()}, conf={conf_path.is_file()}"
-    data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    memmap_c = pkg / "Library/MemoryMapLib/MemoryMapLib.c"
+    fdf_path = pkg / "pa3q.fdf"
+    devbuild_path = pkg / "DeviceBuild.py"
+    for p in (toml_path, conf_path, memmap_c, fdf_path, devbuild_path):
+        if not p.is_file():
+            return False, f"Missing artifact: {p}"
+
+    raw_toml = toml_path.read_text(encoding="utf-8")
+    try:
+        data = tomllib.loads(raw_toml)
+    except tomllib.TOMLDecodeError as exc:
+        return False, f"pa3q.toml invalid TOML: {exc}"
+
+    active_lines = [ln.strip().lower() for ln in raw_toml.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    for forbidden in ("0x9fc00000", "0x9fd00000", "0xf0000000"):
+        if any(forbidden in ln for ln in active_lines):
+            return False, f"pa3q.toml contains active SM8250/redwood literal {forbidden}"
+
     res, env_vars = source_device_conf(ctx.repo_root, "pa3q")
     if res.returncode != 0:
         return False, f"load_device pa3q failed: {res.combined}"
-    fd_base = normalize_hex(env_vars.get("FD_BASE", ""))
-    fd_size = normalize_hex(env_vars.get("FD_SIZE", ""))
-    if fd_base is not None and fd_size is not None:
-        if fd_base != data["uefi_fd"]["base"] or fd_size != data["uefi_fd"]["size"]:
-            return (
-                False,
-                f"FD mismatch: pa3q.conf=({fd_base:#x},{fd_size:#x}) vs pa3q.toml=({data['uefi_fd']['base']:#x},{data['uefi_fd']['size']:#x})",
-            )
-        return True, f"pa3q.toml [uefi_fd] matches pa3q.conf FD_BASE={fd_base:#x}, FD_SIZE={fd_size:#x}"
-    # If pa3q.conf intentionally leaves FD_BASE/FD_SIZE empty as unverified, verify pa3q.toml matches MemoryMapLib.c
-    if not memmap_c.is_file():
-        return False, f"Missing {memmap_c}"
-    entries = _parse_memory_map_entries(memmap_c.read_text(encoding="utf-8", errors="replace"))
-    t_base, t_size = data["uefi_fd"]["base"], data["uefi_fd"]["size"]
-    if not any(b == t_base and s == t_size for _n, b, s, _m in entries):
-        return False, f"pa3q.toml [uefi_fd] ({t_base:#x}, {t_size:#x}) not matched in MemoryMapLib.c"
-    return True, f"pa3q.toml [uefi_fd] ({t_base:#x}, {t_size:#x}) matches MemoryMapLib.c (pa3q.conf unverified empty)"
+    raw_fd_base = env_vars.get("FD_BASE", "").strip()
+    raw_fd_size = env_vars.get("FD_SIZE", "").strip()
+    if bool(raw_fd_base) != bool(raw_fd_size):
+        return False, f"pa3q.conf has partial FD definition: FD_BASE={raw_fd_base!r}, FD_SIZE={raw_fd_size!r}"
+
+    memmap_text = memmap_c.read_text(encoding="utf-8", errors="replace")
+    decls = _parse_memory_map_declarations(memmap_text)
+    fd_decls = [d for d in decls if d[0] == "UEFI FD"]
+    if len(fd_decls) != 1:
+        return False, f"MemoryMapLib.c expected single 'UEFI FD' declaration, found {fd_decls}"
+    _fd_name, mem_fd_base_expr, mem_fd_size_expr, _mem_fd_type = fd_decls[0]
+
+    forbidden_sm8250 = {0x9FC00000, 0x9FD00000, 0xF0000000}
+
+    if raw_fd_base and raw_fd_size:
+        fd_base = normalize_hex(raw_fd_base)
+        fd_size = normalize_hex(raw_fd_size)
+        if fd_base is None or fd_size is None or fd_base <= 0 or fd_size <= 0:
+            return False, f"pa3q.conf invalid FD_BASE/FD_SIZE: FD_BASE={raw_fd_base!r}, FD_SIZE={raw_fd_size!r}"
+        if fd_base in forbidden_sm8250:
+            return False, f"pa3q.conf uses forbidden SM8250 FD_BASE={fd_base:#x}"
+        if "uefi_fd" not in data:
+            return False, "pa3q.conf defines FD_BASE/FD_SIZE but pa3q.toml omits [uefi_fd]"
+        t_base = data["uefi_fd"].get("base")
+        t_size = data["uefi_fd"].get("size")
+        if (
+            isinstance(t_base, bool)
+            or isinstance(t_size, bool)
+            or not isinstance(t_base, int)
+            or not isinstance(t_size, int)
+            or t_base <= 0
+            or t_size <= 0
+        ):
+            return False, f"pa3q.toml [uefi_fd] invalid base/size: {data['uefi_fd']}"
+        if t_base != fd_base or t_size != fd_size:
+            return False, f"FD mismatch: pa3q.conf=({fd_base:#x},{fd_size:#x}) vs pa3q.toml=({t_base:#x},{t_size:#x})"
+        mem_b = normalize_hex(mem_fd_base_expr)
+        mem_s = normalize_hex(mem_fd_size_expr)
+        numeric_ok = mem_b == fd_base and mem_s == fd_size
+        symbolic_ok = (
+            "#ifndef PA3Q_MEMMAP_VERIFIED" in memmap_text
+            and mem_fd_base_expr == "PA3Q_FD_BASE"
+            and mem_fd_size_expr == "PA3Q_FD_SIZE"
+        )
+        if not (numeric_ok or symbolic_ok):
+            return False, f"MemoryMapLib.c 'UEFI FD' ({mem_fd_base_expr}, {mem_fd_size_expr}) does not match ({fd_base:#x}, {fd_size:#x})"
+        return True, f"pa3q.toml [uefi_fd], pa3q.conf, and MemoryMapLib.c agree on FD_BASE={fd_base:#x}, FD_SIZE={fd_size:#x}"
+
+    # pa3q.conf intentionally leaves FD_BASE/FD_SIZE empty as unverified.
+    if "uefi_fd" in data:
+        t_base = data["uefi_fd"].get("base")
+        t_size = data["uefi_fd"].get("size")
+        if (
+            isinstance(t_base, bool)
+            or isinstance(t_size, bool)
+            or not isinstance(t_base, int)
+            or not isinstance(t_size, int)
+            or t_base <= 0
+            or t_size <= 0
+        ):
+            return False, f"pa3q.toml [uefi_fd] invalid base/size: {data['uefi_fd']}"
+        if t_base in forbidden_sm8250:
+            return False, f"pa3q.toml [uefi_fd] uses forbidden SM8250 base: {t_base:#x}"
+        entries = _parse_memory_map_entries(memmap_text)
+        if not any(n == "UEFI FD" and b == t_base and s == t_size for n, b, s, _m in entries):
+            return False, f"pa3q.toml [uefi_fd] ({t_base:#x}, {t_size:#x}) not matched by MemoryMapLib.c 'UEFI FD'"
+        return True, f"pa3q.toml [uefi_fd] ({t_base:#x}, {t_size:#x}) matches MemoryMapLib.c (pa3q.conf empty)"
+
+    # Guarded unverified state across pa3q.toml, pa3q.conf, MemoryMapLib.c, pa3q.fdf, and DeviceBuild.py.
+    if "#[uefi_fd]" not in raw_toml or "UNVERIFIED" not in raw_toml or "uefiplat.cfg" not in raw_toml:
+        return False, "pa3q.toml omits [uefi_fd] without #[uefi_fd] / UNVERIFIED / uefiplat.cfg boundary markers"
+    if "#ifndef PA3Q_MEMMAP_VERIFIED" not in memmap_text or mem_fd_base_expr != "PA3Q_FD_BASE" or mem_fd_size_expr != "PA3Q_FD_SIZE":
+        return False, f"MemoryMapLib.c must guard unverified 'UEFI FD' symbolically as (PA3Q_FD_BASE, PA3Q_FD_SIZE), got ({mem_fd_base_expr!r}, {mem_fd_size_expr!r})"
+    fdf_text = fdf_path.read_text(encoding="utf-8", errors="replace")
+    for macro in ("$(FD_BASE)", "$(FD_SIZE)", "$(FD_BLOCKS)"):
+        if macro not in fdf_text:
+            return False, f"pa3q.fdf missing parameterized FD macro {macro}"
+    devbuild_text = devbuild_path.read_text(encoding="utf-8", errors="replace")
+    for var in ("FD_BASE", "FD_SIZE", "FD_BLOCKS"):
+        if f'"{var}"' not in devbuild_text:
+            return False, f"DeviceBuild.py missing pre-build guard for {var}"
+    return True, "pa3q.toml #[uefi_fd], pa3q.conf, MemoryMapLib.c, pa3q.fdf, and DeviceBuild.py consistently guard unverified SM8750 FD bounds"
 
 
 def f5_t2_04_uefi_apply_refuses_existing_musilicium(ctx: RunContext) -> tuple[bool, str]:
