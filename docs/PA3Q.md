@@ -151,13 +151,13 @@ Why iOS 16.5 was chosen over `ios26/` (`xnu-12377.121.6`):
 Milestone 1 and subsequent build targets (`pa3q`) can be verified cleanly up to two external boundaries:
 
 ### 5.1 Missing Apple / Host Build Inputs
-- `~/theos` (`iPhoneOS16.5.sdk`) and `Xcode.app` (`iphoneos` SDK) — required for XNU and iOS userland binaries.
+- `~/theos` (`iPhoneOS16.5.sdk`, `~/theos/toolchain/linux/iphone/bin/ld`) and `Xcode.app` (`iphoneos` SDK) — required for XNU and iOS userland binaries.
 - Running Linux ARM64 Docker daemon & `7z` (23+) — required by `common/bootstrap.sh` / `xnu-build.sh` / `ios165/fetch.sh`.
 - `xnu-src`, `xnu-deps/` fetched dependencies, `ios165/` IPSW/rootfs/`dyld_shared_cache`, `Mu-Silicium/`, and `prebuilt/{mach.*,loader.efi,uefi/}`.
 
 ### 5.2 Missing Target / Vendor Inputs (Blocked by `ro.boot.flash.locked=1`)
 - `uefi/files/Resources/DTBs/pa3q.dtb` (`/sys/firmware/fdt` is `root:root` `0400`, `EACCES(13)` for `shell`; `boot_a`/`vendor_boot_a` raw partitions also return `EACCES(13)`).
-- `xbl_a` / `uefi_a` DXE binaries and `uefiplat.cfg` memory map — needed to populate `UEFI_FD`, `FD_BASE`, `FD_SIZE`, `PAYLOAD_BASE`, `FB_BASE`, `gic_dist`, `gic_redist`, and `io_base`/`io_size` in `common/devices/pa3q.conf` and `common/devices/pa3q.platform.c`.
+- `uefi/files/Binaries/pa3q/` (`xbl_a` / `uefi_a` DXE binaries) and `uefiplat.cfg` memory map — needed to populate `UEFI_FD`, `FD_BASE`, `FD_SIZE`, `PAYLOAD_BASE`, `FB_BASE`, `gic_dist`, `gic_redist`, and `io_base`/`io_size` in `common/devices/pa3q.conf` and `common/devices/pa3q.platform.c`.
 - Raw GPT (`sda`/`sdd` headers) and bootloader unlock (`flash.locked=0`) — required before carving a `darwin` partition or flashing/booting `out/pa3q-boot.img`.
 
 ---
@@ -183,9 +183,18 @@ All host-verifiable components for `pa3q` (`SM-S938B`) run reproducibly up to th
    - Steps 2–7 explicitly report `skipped:` when `ios165/rootfs.dmg` or an unpacked APFS image is absent (e.g. `bash tools/apfs/run-tests.sh /nonexistent/pa3q_image_0000.apfs` exits `0`).
 2. **UEFI Loader (`LOADER_TARGET=PA3Q bash xnuloader/build.sh`)**:
    - Builds `xnuloader/loader.efi` (`7,680` bytes, PE32+ AArch64 EFI application, `ImageBase=0xa1000000`) cleanly using `clang` + Homebrew `lld@21` (`lld-link`).
-3. **Common Device Build (`bash common/build.sh pa3q`)**:
-   - Builds `xnuloader/loader.efi` (`LOADER_TARGET=PA3Q`) and halts cleanly (`rc=1`) at the missing external inputs (`missing ~/theos/sdks/iPhoneOS16.5.sdk` and `ios165/` rootfs/iOS files), refusing any `z3q` fallback.
-4. **XNU Build Input Check (`./xnu-build.sh --check`)**:
+3. **`pa3qPkg` Fail-Closed Compile & Bootstrap Checks**:
+   - `clang -fsyntax-only` on `uefi/files/Platforms/Samsung/pa3qPkg/Library/MemoryMapLib/MemoryMapLib.c` (without `-DPA3Q_MEMMAP_VERIFIED`) exits `1` with `#error "UNVERIFIED SM8750 memory map: region sizes, UEFI FD, and PAYLOAD_BASE require xbl_a/uefi_a uefiplat.cfg and pa3q.dtb (never reuse SM8250 values)"`.
+   - `clang -fsyntax-only` on `uefi/files/Platforms/Samsung/pa3qPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c` (without `-DPA3Q_CONFIGMAP_VERIFIED`) exits `1` with `#error "UNVERIFIED SM8750 configuration map: uefiplat.cfg offsets require extracted xbl_a/uefi_a"`.
+   - `SKIP="setup ios xnu deps firmware build" bash common/bootstrap.sh pa3q` exits `1`, halting on missing `uefi/files/Binaries/pa3q (xbl_a/uefi_a DXEs)` and `uefi/files/Resources/DTBs/pa3q.dtb`.
+4. **Common Device Build (`bash common/build.sh pa3q`)**:
+   - Builds `xnuloader/loader.efi` (`LOADER_TARGET=PA3Q`) and halts cleanly (`rc=1`) at the missing external inputs (`missing ~/theos/sdks/iPhoneOS16.5.sdk` and `no iOS files yet: run ios165/fetch.sh first`), refusing any `z3q` fallback.
+5. **A/B Packaging & `sda38` Refusal Checks**:
+   - `python3 mkxnuimg.py --device pa3q` exits `1` (`cannot package boot image for 'pa3q'`), listing unset/empty `FD_BASE`, `FD_SIZE`, `PAYLOAD_BASE` (refusing redwood fallback) and missing `Mu-Silicium/BootShim`, `SILICIUM_UEFI.fd`, `pa3q.dtb`, `ramdisk`, and `mkbootimg.py`.
+   - `XL_DEVICE=pa3q ANDROID_SERIAL=NONEXISTENT_PA3Q_0000 bash ./xl enter` exits `1` (`xl: refusing 'enter' for pa3q (BOOT_VIA=odin, A/B slot boot_a): Odin/Download mode has no fastboot boot`).
+   - `XL_DEVICE=pa3q python3 tools/darwin-write.py check` exits `2` (`darwin-write: REFUSED check: pa3q has NO verified darwin partition (A/B device: boot_a, logfs); reusing z3q/y2q sda38 (LBA 28904448..62458874) is STRICTLY FORBIDDEN`).
+6. **XNU Build Input Check (`./xnu-build.sh --check`)**:
    - Exits `1` listing the exact 8 missing external inputs: `xnu-src/.../MakeInc.def`, `~/theos/sdks/iPhoneOS16.5.sdk`, `~/theos/toolchain/linux/iphone/bin/ld`, `xnu-deps/sdk/iPhoneOS16.5.xnu.sdk`, `libfirehose_kernel.a`, `libpthread_kext.a`, `xnu-deps/host/bin/ld64`, and `xnu-deps/host/bin/migcom`.
-5. **E2E Verification Suite (`bash tests/e2e_pa3q/run.sh --verify-remote`)**:
-   - Exercises live `adb` capture/probe on `SM-S938B`, `pa3q.conf`, `xnuloader`, `pa3qPkg` (`PA3Q_MEMMAP_VERIFIED` / `#[uefi_fd]`), `mkxnuimg.py` / `xl` / `darwin-write.py` A/B & `sda38` safety, XNU `pa3q` platform/UFS/FB gating, APFS checks, `TIMELINE.md`, and `gauravsaini/hackios-saini` git remote parity.
+7. **E2E Verification Suite (`tests/e2e_pa3q/run.sh`)**:
+   - `bash tests/e2e_pa3q/run.sh --self-check` passes (`SELF-CHECK: PASS (105 tests registered)`: `45` Tier 1 + `45` Tier 2 + `10` Tier 3 + `5` Tier 4, `py_compile`, `IsolatedWorkspace`, negative `adb` probe).
+   - `bash tests/e2e_pa3q/run.sh --verify-remote` exercises live `adb` capture/probe on `SM-S938B`, `pa3q.conf`, `xnuloader`, `pa3qPkg` (`PA3Q_MEMMAP_VERIFIED` / `PA3Q_CONFIGMAP_VERIFIED` / `#[uefi_fd]`), `mkxnuimg.py` / `xl` / `darwin-write.py` A/B & `sda38` safety, XNU `pa3q` platform/UFS/FB gating, APFS checks, `TIMELINE.md`, and `gauravsaini/hackios-saini` git remote parity.
