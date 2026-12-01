@@ -9,7 +9,7 @@
 set -e
 cd "$(dirname "$(readlink -f "$0")")"
 MU=../Mu-Silicium
-PORTS="Xiaomi/redwood Samsung/y2q Samsung/z3q"
+PORTS="Xiaomi/redwood Samsung/y2q Samsung/z3q Samsung/pa3q"
 git -C $MU rev-parse HEAD > BASE
 git -C $MU diff -- BootShim Silicon > mu-silicium.patch
 rm -rf files
@@ -20,10 +20,17 @@ for port in $PORTS; do
 	mkdir -p files/Platforms/$vendor
 	cp -r $MU/Platforms/$vendor/${device}Pkg files/Platforms/$vendor/
 	cp $MU/Resources/Configs/$device.toml files/Resources/Configs/
-	cp $MU/Resources/DTBs/$device.dtb files/Resources/DTBs/
-	cp -r $MU/Binaries/$device files/Binaries/
+	if [ "$device" = pa3q ]; then
+		[ ! -f "$MU/Resources/DTBs/$device.dtb" ] || cp "$MU/Resources/DTBs/$device.dtb" files/Resources/DTBs/
+		[ ! -d "$MU/Binaries/$device" ] || cp -r "$MU/Binaries/$device" files/Binaries/
+	else
+		cp $MU/Resources/DTBs/$device.dtb files/Resources/DTBs/
+		cp -r $MU/Binaries/$device files/Binaries/
+	fi
 done
-python3 -I ../tools/dtb-scrub.py files/Resources/DTBs/*.dtb
+if compgen -G "files/Resources/DTBs/*.dtb" > /dev/null; then
+	python3 -I ../tools/dtb-scrub.py files/Resources/DTBs/*.dtb
+fi
 cp $MU/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.[ch] files/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/
 find files -name __pycache__ -prune -exec rm -rf {} +
 echo "uefi/export.sh: base $(cut -c1-12 BASE), patch $(wc -l < mu-silicium.patch) lines, $(find files -type f | wc -l) files"

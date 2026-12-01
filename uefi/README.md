@@ -48,3 +48,14 @@ and `tools/update-prebuilt.sh` refreshes `prebuilt/uefi`.
 
 A build from scratch by these instructions has not been re-run since (the tree was built along the way while
 the port was made). For a port to another phone, see `docs/PORTING.md`.
+
+## pa3q (Samsung Galaxy S25 Ultra, SM-S938B, SM8750)
+
+Stage-1 UEFI scaffolding lives at `files/Platforms/Samsung/pa3qPkg/` and `files/Resources/Configs/pa3q.toml`.
+Unlike SM8250 (`y2qPkg`/`z3qPkg`), SM8750 (`sun`) requires `PakalaPkg`, separate `xbl_a` (`sdb1`) and
+`uefi_a` (`sdd21`) DXE extraction (`Binaries/pa3q/`), and `Resources/DTBs/pa3q.dtb`, plus verified
+`uefiplat.cfg` memory-map/FD/payload regions (SM8250 `0xF0000000` collides with `trust_ui_vm_region@f3800000`,
+and `gunyah_hyp_region@80000000` / `aop_tme_uefi_merged_region@81c80000` / `smem_region@81d00000` are
+reserved). Because the connected unit is bootloader-locked (`ro.boot.flash.locked=1`, `/sys/firmware/fdt`
+and `xbl_a`/`uefi_a` blocked), those SM8750 inputs remain **missing / unverified**; `MemoryMapLib.c`,
+`ConfigurationMapLib.c`, and `pa3qPkg/DeviceBuild.py` fail closed rather than reusing SM8250 addresses.

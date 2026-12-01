@@ -2,14 +2,14 @@
 """Write an image into the phone's darwin partition, and nowhere else, from Android or TWRP (adb, root).
 
 usage:
-  darwin-write.py check                 darwin's identity, read from the phone now                (writes nothing)
-  darwin-write.py sum   BLOCK COUNT     sha256 of COUNT blocks of darwin from BLOCK                (writes nothing)
-  darwin-write.py plan  IMAGE BLOCK     every check `write` makes, and the command it would run    (writes nothing)
-  darwin-write.py write IMAGE BLOCK     with DARWIN_WRITE=yes: IMAGE at darwin's block BLOCK, read back and compared
-  darwin-write.py zero  BLOCK COUNT     with DARWIN_WRITE=yes: zeros over COUNT blocks, read back and compared
-  darwin-write.py volume IMAGE          with DARWIN_INSTALL=yes: the iOS volume itself at block 0, once, when the
-                                        port is set up (IMAGE exactly the volume's size); read back and compared
-  darwin-write.py selftest              the refusals, against this tool's own checks and a GPT read now (writes nothing)
+  darwin-write.py [--device NAME] check                 darwin's identity, read from the phone now                (writes nothing)
+  darwin-write.py [--device NAME] sum   BLOCK COUNT     sha256 of COUNT blocks of darwin from BLOCK                (writes nothing)
+  darwin-write.py [--device NAME] plan  IMAGE BLOCK     every check `write` makes, and the command it would run    (writes nothing)
+  darwin-write.py [--device NAME] write IMAGE BLOCK     with DARWIN_WRITE=yes: IMAGE at darwin's block BLOCK, read back and compared
+  darwin-write.py [--device NAME] zero  BLOCK COUNT     with DARWIN_WRITE=yes: zeros over COUNT blocks, read back and compared
+  darwin-write.py [--device NAME] volume IMAGE          with DARWIN_INSTALL=yes: the iOS volume itself at block 0, once, when the
+                                                        port is set up (IMAGE exactly the volume's size); read back and compared
+  darwin-write.py [--device NAME] selftest              the refusals, against this tool's own checks and a GPT read now (writes nothing)
 
 Blocks are darwin's own, 4096 bytes, counted from the partition's start. What it takes to write:
 
@@ -25,14 +25,16 @@ Blocks are darwin's own, 4096 bytes, counted from the partition's start. What it
     the name is checked again to be sda34 of darwin's size. Never /dev/block/sda or anything else.
   - afterwards the blocks are read back and their sha256 has to be the image's.
 
-Each phone's darwin is its own (XL_DEVICE=redwood, the default, or y2q): which entry of the GPT, where, and its
-unique GUID, in DEVICES below. A root shell (TWRP's) is used as it is; Android's is reached through su.
+Each phone's darwin is its own (--device, XL_DEVICE, or DEVICE: redwood, y2q, or z3q; pa3q and A/B devices
+have NO darwin partition and sda38 reuse is strictly forbidden). A root shell (TWRP's) is used as it is;
+Android's is reached through su.
 
 Every attempt, refused or done, goes into logs/darwin-write.log.
 """
 import binascii
 import hashlib
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -56,15 +58,15 @@ DEVICES = {
     'z3q': dict(partn=38, first=28904448, last=62458874, unique='489C5013-E662-4E33-ABE1-516B1AEAE907',
                 tmp='/data/darwin-write.img'),
 }
-DEVICE = os.environ.get('XL_DEVICE') or 'redwood'
-if DEVICE not in DEVICES:
-    sys.exit('darwin-write: no darwin known for XL_DEVICE=%s (%s)' % (DEVICE, ', '.join(DEVICES)))
+
+# Runtime globals populated by resolve_device(); redwood defaults allow safe direct imports for tests.
+DEVICE = 'redwood'
 PARTN = DEVICES[DEVICE]['partn']
 FIRST = DEVICES[DEVICE]['first']
 LAST = DEVICES[DEVICE]['last']
 UNIQUE = DEVICES[DEVICE]['unique']
 TMP = DEVICES[DEVICE]['tmp']
-BLOCKS = LAST - FIRST + 1                               # redwood 5242875, y2q 33554683
+BLOCKS = LAST - FIRST + 1
 NODE = '/dev/block/sda%d' % PARTN
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -80,6 +82,71 @@ def log(line):
     with open(LOG, 'a') as f:
         f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), line))
     print('darwin-write: ' + line)
+
+
+def device_is_ab_from_conf(dev):
+    conf = os.path.join(ROOT, 'common', 'devices', f'{dev}.conf')
+    if not os.path.isfile(conf):
+        return False
+    try:
+        with open(conf, 'r', encoding='utf-8', errors='replace') as f:
+            text = f.read()
+    except OSError:
+        return False
+    return bool(re.search(r'^\s*AB_SLOTS\s*=\s*["\']?true["\']?\b', text, re.MULTILINE))
+
+
+def resolve_device(cli_device=None):
+    global DEVICE, PARTN, FIRST, LAST, UNIQUE, TMP, BLOCKS, NODE
+    xl_dev = os.environ.get('XL_DEVICE', '').strip()
+    env_dev = os.environ.get('DEVICE', '').strip()
+    if cli_device is not None:
+        dev = cli_device.strip()
+        if not dev:
+            raise Refused('--device cannot be empty')
+    else:
+        if xl_dev and env_dev and xl_dev != env_dev:
+            raise Refused('conflicting XL_DEVICE=%r and DEVICE=%r' % (xl_dev, env_dev))
+        dev = xl_dev or env_dev or 'redwood'
+
+    if dev == 'pa3q' or device_is_ab_from_conf(dev):
+        raise Refused(
+            '%s has NO verified darwin partition (A/B device: boot_a, logfs); '
+            'reusing z3q/y2q sda38 (LBA 28904448..62458874) is STRICTLY FORBIDDEN '
+            'because sda38 on pa3q is an Android partition' % dev
+        )
+    if dev not in DEVICES:
+        raise Refused('no darwin known for device=%s (%s)' % (dev, ', '.join(DEVICES)))
+
+    DEVICE = dev
+    PARTN = DEVICES[DEVICE]['partn']
+    FIRST = DEVICES[DEVICE]['first']
+    LAST = DEVICES[DEVICE]['last']
+    UNIQUE = DEVICES[DEVICE]['unique']
+    TMP = DEVICES[DEVICE]['tmp']
+    BLOCKS = LAST - FIRST + 1
+    NODE = '/dev/block/sda%d' % PARTN
+    return DEVICE
+
+
+def check_adb_device():
+    """Block cross-device operations if the attached adb phone does not match DEVICE."""
+    try:
+        r = subprocess.run(['adb', 'shell', 'getprop', 'ro.product.device'], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if r.returncode != 0:
+        return
+    prod = r.stdout.strip()
+    if not prod:
+        return
+    if prod == 'pa3q':
+        raise Refused(
+            "connected adb device is 'pa3q' (SM-S938B): pa3q has NO darwin partition and "
+            'reusing %s sda%d (or z3q sda38) is STRICTLY FORBIDDEN' % (DEVICE, PARTN)
+        )
+    if prod != DEVICE:
+        raise Refused('connected adb device is %r, refusing to apply %r (sda%d) partition assumptions' % (prod, DEVICE, PARTN))
 
 
 _root_shell = None
@@ -156,6 +223,7 @@ def check_gpt(raw):
 
 def identity():
     """darwin's identity, read now. Raises Refused on anything that is not as it was."""
+    check_adb_device()
     out = phone('''
 echo "node=$(readlink -f %(dev)s)"
 echo "lun=$(readlink -f /sys/class/block/sda/device)"
@@ -330,6 +398,7 @@ def cmd_zero(block, count):
 
 def cmd_selftest():
     """The refusals: each must refuse, and none of them reaches the phone's dd."""
+    check_adb_device()
     ok = True
     for block, count, why in ((PROTECTED - 1, 256, 'one block into the iOS volume'), (0, 1, 'the iOS volume\'s superblock'),
                               (BLOCKS - 100, 256, 'past darwin\'s end'), (BLOCKS, 1, 'right after darwin'),
@@ -380,9 +449,34 @@ def cmd_selftest():
     return ok
 
 
+def parse_cli(argv):
+    cli_device = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ('-h', '--help'):
+            print(__doc__)
+            sys.exit(0)
+        elif arg == '--device':
+            if i + 1 >= len(argv):
+                raise Refused('--device requires an argument')
+            cli_device = argv[i + 1]
+            i += 2
+        elif arg.startswith('--device='):
+            cli_device = arg.split('=', 1)[1]
+            i += 1
+        else:
+            rest.append(arg)
+            i += 1
+    return cli_device, rest
+
+
 def main():
-    a = sys.argv[1:]
+    raw_args = sys.argv[1:]
     try:
+        cli_device, a = parse_cli(raw_args)
+        resolve_device(cli_device)
         if a == ['check']:
             log('check: ' + identity())
         elif len(a) == 3 and a[0] == 'sum':
@@ -402,7 +496,7 @@ def main():
         else:
             sys.exit(__doc__)
     except Refused as e:
-        log('REFUSED %s: %s' % (' '.join(a), e))
+        log('REFUSED %s: %s' % (' '.join(raw_args), e))
         sys.exit(2)
 
 

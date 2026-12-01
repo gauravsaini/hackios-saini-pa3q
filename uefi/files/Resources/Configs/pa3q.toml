@@ -1,0 +1,27 @@
+#
+# Boot Shim Configs (SM-S938B / pa3q / SM8750)
+#
+[boot_shim]
+requires_kernel_header = true
+
+#
+# UEFI FD Configs
+# UNVERIFIED: SM8750 FD base and size require extracted uefiplat.cfg from
+# xbl_a (sdb1) + uefi_a (sdd21). Never copy SM8250 values here.
+#
+#[uefi_fd]
+#base = 0x<UNVERIFIED>
+#size = 0x<UNVERIFIED>
+
+#
+# Android Boot Image Kernel Configs
+#
+[boot_image_kernel]
+kernel_compression = "gzip"
+append_dtb         = true
+
+#
+# Android Boot Image Configs
+#
+[boot_image]
+header_version = 1

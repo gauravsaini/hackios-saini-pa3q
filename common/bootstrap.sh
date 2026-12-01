@@ -21,12 +21,11 @@
 # (or a rooted Android) on adb; without it the GPU and Wi-Fi are left out of the images, and step 6 can
 # be run later on its own, followed by step 7.
 . "$(dirname "$(readlink -f "$0")")/lib.sh"
-DEVICE_ARG=$1
-load_device "$1"; shift
+load_device "${1:-}"; [ $# -gt 0 ] && shift
 skip() { [[ " $SKIP " == *" $1 "* ]]; }
 step() { echo; echo "=== bootstrap: $* ==="; }
 BUILD_VARS=("$@")
-[ ${#BUILD_VARS[@]} = 0 ] && [[ "$DEVICE_ARG" =~ ^(y2q|z3q)$ ]] && BUILD_VARS=(FLASHBOOT=1 CRYPTEXES=flash)
+[ ${#BUILD_VARS[@]} = 0 ] && [[ "$DEVICE" =~ ^(y2q|z3q)$ ]] && BUILD_VARS=(FLASHBOOT=1 CRYPTEXES=flash)
 
 if ! skip setup; then
 	step "1. the host"
@@ -58,6 +57,12 @@ if ! skip uefi && [ "$KIND" = phone ]; then
 	if [ -n "$UEFI_FD" ] || [ -f "$FD" ]; then
 		echo "already there (${UEFI_FD:-$FD})"
 	else
+		if [ "$UEFI_TARGET" = pa3q ]; then
+			dtb_check=${DTB:-uefi/files/Resources/DTBs/$UEFI_TARGET.dtb}
+			if [ ! -d "uefi/files/Binaries/$UEFI_TARGET" ] || [ ! -f "$dtb_check" ]; then
+				die "pa3q UEFI build requires extracted SM8750 vendor inputs: uefi/files/Binaries/pa3q (xbl_a/uefi_a DXEs) and $dtb_check (see docs/PA3Q.md; use SKIP=uefi to test other steps)"
+			fi
+		fi
 		[ -d Mu-Silicium ] || uefi/apply.sh
 		[ -x venv/bin/python3 ] || python3 -m venv venv
 		venv/bin/pip install -q -r Mu-Silicium/pip-requirements.txt
@@ -73,7 +78,7 @@ if ! skip uefi && [ "$KIND" = phone ]; then
 	fi
 fi
 
-if ! skip firmware && [[ "$DEVICE_ARG" =~ ^(y2q|z3q)$ ]]; then
+if ! skip firmware && [[ "$DEVICE" =~ ^(y2q|z3q)$ ]]; then
 	step "6. the phone's own firmware"
 	if [ -s fw-gpu/a650_sqe.fw ] && [ -s fw-wifi-y2q/bcmdhd_sta.bin_b1 ]; then
 		echo "already there (fw-gpu/, fw-wifi-y2q/)"
@@ -83,21 +88,29 @@ if ! skip firmware && [[ "$DEVICE_ARG" =~ ^(y2q|z3q)$ ]]; then
 		echo "no phone on adb: the images are made without the GPU's and the Wi-Fi's firmware"
 		echo "(later: the phone into TWRP, tools/y2q-firmware.sh, then: common/build.sh y2q ${BUILD_VARS[*]})"
 	fi
+elif ! skip firmware && [ "$DEVICE" = pa3q ]; then
+	step "6. the phone's own firmware"
+	echo "pa3q Stage-1: skipping vendor firmware bundling (FIRMWARE=\"\"; see docs/PA3Q.md)"
 fi
 
 if ! skip build; then
 	step "7. kernel, loader and images"
-	common/build.sh "$DEVICE_ARG" "${BUILD_VARS[@]}"
+	common/build.sh "$DEVICE" "${BUILD_VARS[@]}"
 fi
 
 echo
 echo "bootstrap: done. Next:"
-case "$DEVICE_ARG" in
+case "$DEVICE" in
 y2q|z3q) cat <<EOF
-  XL_DEVICE=$DEVICE_ARG ./xl enter              # the phone in TWRP: writes the loader's image to boot (asks first)
-  XL_DEVICE=$DEVICE_ARG ./xl run                # a run over USB (a volume key during the loader's 2 s wait)
-  XL_DEVICE=$DEVICE_ARG ./xl install-autoboot   # or: a boot image that starts iOS by itself (asks first)
-  Keep a backup of Android's own boot image: XL_DEVICE=$DEVICE_ARG ./xl restore-boot FILE puts it back.
+  XL_DEVICE=$DEVICE ./xl enter              # the phone in TWRP: writes the loader's image to boot (asks first)
+  XL_DEVICE=$DEVICE ./xl run                # a run over USB (a volume key during the loader's 2 s wait)
+  XL_DEVICE=$DEVICE ./xl install-autoboot   # or: a boot image that starts iOS by itself (asks first)
+  Keep a backup of Android's own boot image: XL_DEVICE=$DEVICE ./xl restore-boot FILE puts it back.
+EOF
+	;;
+pa3q) cat <<EOF
+  pa3q uses Odin/Download mode (BOOT_VIA=$BOOT_VIA, AB_SLOTS=$AB_SLOTS, BOOT_PARTITION=${BOOT_PARTITION:-boot_a}).
+  Unlock bootloader and supply uefi/files/Binaries/pa3q, pa3q.dtb, and verified SM8750 addresses (docs/PA3Q.md) before packaging/flashing.
 EOF
 	;;
 qemu-virt) echo "  common/run.sh qemu-virt" ;;

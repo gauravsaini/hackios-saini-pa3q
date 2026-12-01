@@ -19,8 +19,13 @@ qemu)
 		tee logs/qemu-$(date +%H%M%S).log
 	;;
 phone)
-	command -v fastboot >/dev/null || die "fastboot is not installed"
-	./xl enter || die "could not get the phone into the loader (USB? unlocked bootloader?)"
+	export XL_DEVICE=$DEVICE
+	if [ "$BOOT_VIA" = odin ]; then
+		[ "$(./xl state)" = loader ] || die "$DEVICE uses Odin/Download mode (BOOT_VIA=odin, A/B slot ${BOOT_PARTITION:-boot_a}), not fastboot boot; see docs/PA3Q.md"
+	else
+		command -v fastboot >/dev/null || die "fastboot is not installed"
+		./xl enter || die "could not get the phone into the loader (USB? unlocked bootloader?)"
+	fi
 	./xl ramdisk userland/system.apfs
 	XL_SECS=$SECS XL_CMDLINE="${XL_CMDLINE:-$BOOTARGS}" ./xl run
 	echo "run: './xl screenshot shot.png' for the screen, './xl reboot' to go back to Android"

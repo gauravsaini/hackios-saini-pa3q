@@ -15,7 +15,13 @@
 /* ------------------------------------------------------------------------ */
 /* Fixed conventions shared with the boot shim, the packer and the kernel   */
 
+#ifndef PAYLOAD_BASE
+#ifdef LOADER_TARGET_PA3Q
+#define PAYLOAD_BASE        0ULL /* UNVERIFIED: 0xF0000000/0xF3F00000 overlaps pa3q trust_ui_vm_region@f3800000; pass -DPAYLOAD_BASE=0x... once verified */
+#else
 #define PAYLOAD_BASE        0xF0000000ULL
+#endif
+#endif
 #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
 
 struct payload_header { uint32_t magic; uint32_t size; };
@@ -38,8 +44,8 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 #define CHECKPOINT_SELFTEST 999
 #define PANIC_LOG_SIZE      0x80000u
 #define NVRAM_BANK_SIZE     0x2000u
-#define PANIC_LOG_BASE      (PAYLOAD_BASE + PAYLOAD_MAX_SIZE - 0x100000ULL)
 #define PAYLOAD_MAX_SIZE    0x04000000ULL         /* RAM reserved for the payload in the UEFI memory map */
+#define PANIC_LOG_BASE      ((PAYLOAD_BASE) ? ((PAYLOAD_BASE) + PAYLOAD_MAX_SIZE - 0x100000ULL) : 0ULL)
 
 /* ------------------------------------------------------------------------ */
 /* XNU structures (pexpert/pexpert/arm64/boot.h, mach-o/loader.h)           */
@@ -254,15 +260,20 @@ clean_dcache(uint64_t start, uint64_t end)
 /* ------------------------------------------------------------------------ */
 /* Log persistence: raw write to a GPT partition (phone only)               */
 
+static const char16 *log_partition_name(void);
+
 static efi_block_io *
 find_log_partition(void)
 {
 	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
 	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
-	static const char16 want[] = LOG_PARTITION;
+	const char16 *want = log_partition_name();
 	efi_handle *handles;
 	uint64_t count;
 
+	if (want == NULL) {
+		return NULL;
+	}
 	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) {
 		return NULL;
 	}
@@ -274,9 +285,12 @@ find_log_partition(void)
 		if (EFI_ERROR(BS->handle_protocol(handles[i], &part_guid, (void **)&info)) || info->type != 2) {
 			continue;
 		}
-		for (unsigned k = 0; k < sizeof(want) / sizeof(want[0]); k++) {
+		for (unsigned k = 0; k < 36; k++) {
 			if (info->name[k] != want[k]) {
 				match = 0;
+				break;
+			}
+			if (want[k] == 0) {
 				break;
 			}
 		}
@@ -528,8 +542,10 @@ struct platform {
 	/* the port's own partition "darwin" on logical unit 0, the one a write may reach (block_is_darwin): 0 for none */
 	uint64_t darwin_first, darwin_last;      /* its first and last LBA, as the GPT has them */
 	efi_guid darwin_unique;                  /* its unique GUID */
+	const char16 *log_partition;             /* GPT log partition name (NULL: none / A/B logfs safety) */
 };
 
+#ifndef LOADER_TARGET_PA3Q
 static const struct platform platform_qemu_virt = {
 	.name = "qemu-virt", .io_base = 0x08000000, .io_size = 0x08000000,
 	.gic_dist = 0x08000000, .gic_redist = 0x080A0000, .uart = 0x09000000, .psci_hvc = 1,
@@ -541,6 +557,7 @@ static const struct platform platform_qemu_virt = {
 	 */
 	.timeout_scale = 20,
 };
+#endif
 
 static const struct platform platform_redwood = {
 	/* io_base must be non-zero: XNU treats a zero SoC base as "no SoC" and skips clock setup. */
@@ -556,6 +573,7 @@ static const struct platform platform_redwood = {
 	.fb_base = 0xE1000000,
 	.darwin_first = 25374720, .darwin_last = 30617594,
 	.darwin_unique = { 0xfd6854ad, 0x24aa, 0x4fc3, { 0x94, 0xfe, 0x29, 0x01, 0x16, 0x85, 0x8d, 0x68 } },
+	.log_partition = LOG_PARTITION,
 };
 
 static const struct platform platform_y2q = {
@@ -569,6 +587,7 @@ static const struct platform platform_y2q = {
 	/* sda38, 128 GiB at the end of LUN 0, made out of userdata's end (y2q-dump/pre-repartition) */
 	.darwin_first = 28904192, .darwin_last = 62458874,
 	.darwin_unique = { 0xed95d4da, 0xc7dc, 0x4d4a, { 0xa8, 0x74, 0x6a, 0xc0, 0x97, 0x8e, 0xb3, 0x85 } },
+	.log_partition = LOG_PARTITION,
 };
 
 /* The name the kernel sees in /arm-io's device_type. prebuilt/mach.* only knows "y2q" (touch, display, battery, GPU are
@@ -588,13 +607,37 @@ static const struct platform platform_z3q = {
 	/* sda38, 128 GiB at the end of LUN 0, carved off userdata's end (tools/userdata-carve.py, G988N's own GPT) */
 	.darwin_first = 28904448, .darwin_last = 62458874,
 	.darwin_unique = { 0x489c5013, 0xe662, 0x4e33, { 0xab, 0xe1, 0x51, 0x6b, 0x1a, 0xea, 0xe9, 0x07 } },
+	.log_partition = LOG_PARTITION,
 };
+
+#ifdef LOADER_TARGET_PA3Q
+/*
+ * Samsung Galaxy S25 Ultra (SM-S938B, SM8750 / sun).
+ * Locked bootloader blocks /sys/firmware/fdt and xbl_a/uefi_a, so GICD/GICR and fb_base
+ * remain unverified (0); display comes dynamically from UEFI GOP (1440x3120).
+ * A/B partitions (_a/_b) with logfs (sda43) and NO logdump or darwin partition:
+ * log_partition = NULL and darwin_first = darwin_last = 0 (never reuse z3q sda38).
+ */
+static const struct platform platform_pa3q = {
+	.name = "pa3q",
+	.io_base = 0x00400000, .io_size = 0x3FC00000,   /* PROVISIONAL: soc-mmio spans 0x100000..0x32300000 + upper 0x81210000..0xb0000000; verify in pa3q.dtb */
+	.gic_dist = 0, .gic_redist = 0,                 /* UNVERIFIED: requires pa3q.dtb (/sys/firmware/fdt blocked) */
+	.uart = 0,                                      /* phones: no PL011 */
+	.log_other_cpu = 1,
+	.cores = 8, .core_shift = 8,                    /* PROVISIONAL: core_shift=8 Qualcomm MPIDR Aff1 convention */
+	.small_cores = 0x3f,                            /* VERIFIED: 6x Oryon 0x514f0014 + 2x Oryon Prime 0x513f0014 */
+	.fb_base = 0x0,                                 /* UNVERIFIED: dynamic UEFI GOP (1440x3120 PA3_S6E3HAF_AMB686HX01) */
+	.darwin_first = 0, .darwin_last = 0,            /* NO darwin partition on pa3q (forbid z3q sda38) */
+	.log_partition = NULL,                          /* pa3q has logfs (sda43), no logdump */
+};
+#endif
 
 /*
  * The devices the loader knows, told apart by the framebuffer base their UEFI reports. A port to another
  * device adds its description here (common/new-device.sh writes a starting point, docs/PORTING.md says
  * where each value comes from); a display that matches none is QEMU's ramfb.
  */
+#ifndef LOADER_TARGET_PA3Q
 static const struct platform *const platforms[] = {
 	&platform_redwood,
 #ifdef LOADER_TARGET_Z3Q
@@ -603,6 +646,15 @@ static const struct platform *const platforms[] = {
 	&platform_y2q,
 #endif
 };
+#endif
+
+static const struct platform *PLAT;
+
+static const char16 *
+log_partition_name(void)
+{
+	return PLAT != NULL ? PLAT->log_partition : NULL;
+}
 
 /* ------------------------------------------------------------------------ */
 
@@ -913,7 +965,6 @@ __asm__ (
 
 static uint64_t smc_call(uint64_t id, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2);
 static uint64_t smc_x3;
-static const struct platform *PLAT;
 static void clean_dcache(uint64_t start, uint64_t end);
 static void flush_dcache(uint64_t start, uint64_t end);
 
@@ -1899,12 +1950,12 @@ block_is_darwin(const efi_partition_info *info, const efi_block_io *bio, const s
 			return 0;               /* another partition: nothing to say about it */
 		}
 	}
-	if (memcmp(&info->type_guid, &type, sizeof(type)) != 0) {
+	if (PLAT->darwin_first == 0 || PLAT->darwin_last == 0) {
+		why = "this phone has no darwin of the port's";
+	} else if (memcmp(&info->type_guid, &type, sizeof(type)) != 0) {
 		why = "its type GUID is not the one it had";
 	} else if (memcmp(&info->unique_guid, &uniq, sizeof(uniq)) != 0) {
 		why = "its unique GUID is not the one it had";
-	} else if (PLAT->darwin_last == 0) {
-		why = "this phone has no darwin of the port's";
 	} else if (info->start_lba != PLAT->darwin_first || info->end_lba != PLAT->darwin_last) {
 		why = "it does not begin and end where it did";
 	} else if (bp->unit != 0) {
@@ -2497,7 +2548,6 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 #define VIRT_WDT_SET_TIME  0x86000008u
 #define WDT_BITE_MS        30000u
 
-static const struct platform *PLAT;
 static int wdt_armed;
 
 static uint64_t smc_x3;             /* the fourth argument register, for the one call that has one */
@@ -2628,12 +2678,19 @@ parse_number(const char *c, unsigned base)
 static int
 parse_payload(struct payload_info *pi, int verbose)
 {
-	struct payload_header *ph = (struct payload_header *)PAYLOAD_BASE;
+	uint64_t payload_base = PAYLOAD_BASE;
 
 	memset(pi, 0, sizeof(*pi));
 	pi->cmdline = "";
+	if (payload_base == 0) {
+		if (verbose) {
+			print("no verified PAYLOAD_BASE for %s\n", PLAT != NULL ? PLAT->name : "unknown");
+		}
+		return 0;
+	}
+	struct payload_header *ph = (struct payload_header *)payload_base;
 	if (ph->magic != PAYLOAD_MAGIC) {
-		print("no payload at %x (magic %x)\n", PAYLOAD_BASE, (uint64_t)ph->magic);
+		print("no payload at %x (magic %x)\n", payload_base, (uint64_t)ph->magic);
 		return 0;
 	}
 	const uint8_t *p = (const uint8_t *)(ph + 1), *pend = p + ph->size;
@@ -2783,7 +2840,8 @@ choose_window(const struct payload_info *pi)
 	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
 	uint32_t desc_ver;
 	uint64_t best_base = 0, best_size = 0;
-	uint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE;
+	uint64_t pay_lo = PAYLOAD_BASE;
+	uint64_t pay_hi = pay_lo != 0 ? pay_lo + PAYLOAD_MAX_SIZE : 0;
 
 	if (win_size != 0) {
 		return 1;
@@ -2799,7 +2857,7 @@ choose_window(const struct payload_info *pi)
 		}
 		uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
 		/* the payload sits in RAM that UEFI may consider free: stay clear of it */
-		if (lo < pay_hi && hi > pay_lo) {
+		if (pay_lo != 0 && lo < pay_hi && hi > pay_lo) {
 			if (pay_lo - lo > hi - pay_hi && pay_lo > lo) {
 				hi = pay_lo;
 			} else {
@@ -2885,6 +2943,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	print("kernel va %x..%x entry %x\n", vm_lo, vm_hi, entry_va);
 	if (vm_lo < KERNEL_VIRT_BASE + KERNEL_LINK_OFFSET || entry_va == 0) {
 		print("unexpected kernel layout\n");
+		return 0;
+	}
+	if (PLAT->io_base == 0 || PLAT->io_size == 0 ||
+	    PLAT->gic_dist == 0 || PLAT->gic_redist == 0 ||
+	    PLAT->gic_dist < PLAT->io_base || PLAT->gic_redist < PLAT->io_base ||
+	    (PLAT->uart != 0 && PLAT->uart < PLAT->io_base)) {
+		print("%s: unverified SoC/GIC addresses (io=%x size=%x gicd=%x gicr=%x uart=%x); requires verified DTB\n",
+		    PLAT->name, PLAT->io_base, PLAT->io_size, PLAT->gic_dist, PLAT->gic_redist, PLAT->uart);
 		return 0;
 	}
 	if (!choose_window(&pi)) {
@@ -3218,7 +3284,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "secure-boot", 1);
 	dt_prop_u32(&w, "production-cert", 1);
 	dt_prop_u32(&w, "development-cert", 0);
-	dt_prop_u32(&w, "embedded-panic-log-size", PANIC_LOG_SIZE);
+	uint64_t panic_log_base = PANIC_LOG_BASE;
+	if (panic_log_base != 0) {
+		dt_prop_u32(&w, "embedded-panic-log-size", PANIC_LOG_SIZE);
+	}
 	/* An empty but well-formed NVRAM image: IOKit refuses to start without it. */
 	static uint8_t nvram_image[NVRAM_BANK_SIZE];
 	build_nvram_image(nvram_image);
@@ -3290,11 +3359,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_end(&w);
 
 	/* Panic log region: RAM outside XNU's window (tail of the payload reservation). */
-	uint64_t pram_reg[2] = { PANIC_LOG_BASE, PANIC_LOG_SIZE };
-	memset((void *)PANIC_LOG_BASE, 0, PANIC_LOG_SIZE);
-	dt_begin(&w, "pram");
-	dt_prop(&w, "reg", pram_reg, sizeof(pram_reg));
-	dt_end(&w);
+	if (panic_log_base != 0) {
+		uint64_t pram_reg[2] = { panic_log_base, PANIC_LOG_SIZE };
+		memset((void *)panic_log_base, 0, PANIC_LOG_SIZE);
+		dt_begin(&w, "pram");
+		dt_prop(&w, "reg", pram_reg, sizeof(pram_reg));
+		dt_end(&w);
+	}
 
 	/*
 	 * The processors. The first is the one the kernel starts on. With "cpus=N" in its
@@ -3370,6 +3441,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u32(&w, "camera-rear", 1);
 		dt_end(&w);
 	}
+	if (plat->io_base == 0 || plat->io_size == 0 ||
+	    plat->gic_dist == 0 || plat->gic_redist == 0 ||
+	    plat->gic_dist < plat->io_base || plat->gic_redist < plat->io_base) {
+		print("%s: unverified SoC/GIC addresses (io=%x gicd=%x gicr=%x)\n",
+		    plat->name, plat->io_base, plat->gic_dist, plat->gic_redist);
+		return 0;
+	}
 	dt_begin(&w, "gic");
 	dt_prop_str(&w, "device_type", "interrupt-controller");
 	dt_prop_str(&w, "compatible", "arm,gic-v3");
@@ -3377,6 +3455,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
 	dt_end(&w);
 	if (plat->uart != 0) {
+		if (plat->uart < plat->io_base) {
+			print("%s: invalid uart address %x below io_base %x\n", plat->name, plat->uart, plat->io_base);
+			return 0;
+		}
 		dt_begin(&w, "uart0");
 		dt_prop_str(&w, "device_type", "uart");
 		dt_prop_str(&w, "compatible", "arm,pl011");
@@ -3790,7 +3872,8 @@ fb_command(char *cmd)
 		} else if (starts_with(cmd, "download:")) {
 			uint64_t total = parse_number(cmd + 9, 16), got = 0;
 			uint64_t limit = PAYLOAD_MAX_SIZE - 0x100000;
-			uint8_t *dest = (uint8_t *)PAYLOAD_BASE;
+			uint64_t payload_base = PAYLOAD_BASE;
+			uint8_t *dest = (uint8_t *)payload_base;
 			int to_ramdisk = download_to_ramdisk;
 
 			download_to_ramdisk = 0;
@@ -3798,6 +3881,9 @@ fb_command(char *cmd)
 				limit = win_size - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE;
 				dest = (uint8_t *)(win_base + RESIDENT_RD_OFFSET);
 				resident_rd_size = 0;
+			} else if (payload_base == 0) {
+				fb_reply("FAIL", "no verified payload base");
+				return;
 			}
 			if (total == 0 || total > limit) {
 				fb_reply("FAIL", "bad size");
@@ -3989,6 +4075,7 @@ usb_command_loop(void)
 #define FW_CFG_DMA_SELECT 0x08
 #define FW_CFG_DMA_WRITE  0x10
 
+#ifndef LOADER_TARGET_PA3Q
 static uint32_t
 be32(uint32_t v)
 {
@@ -4057,6 +4144,7 @@ ramfb_phone_screen(void)
 	SCREEN.height = RAMFB_HEIGHT;
 	SCREEN.stride = PHONE_WIDTH * 4;
 }
+#endif
 
 #define AUTOBOOT_WAIT_MS        2000
 
@@ -4102,20 +4190,28 @@ efi_main(efi_handle image, efi_system_table *st)
 	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
 	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
 
+#ifdef LOADER_TARGET_PA3Q
+	PLAT = &platform_pa3q;
+#else
 	PLAT = &platform_qemu_virt;
+#endif
 	if (EFI_ERROR(BS->locate_protocol(&gop_guid, NULL, (void **)&GOP)) || GOP->mode == NULL ||
 	    GOP->mode->info == NULL || GOP->mode->fb_base == 0) {
-		GOP = NULL;                     /* no display (QEMU without -device ramfb) */
+		GOP = NULL;                     /* no display (QEMU without -device ramfb, or headless UEFI) */
 	} else {
 		SCREEN.base = GOP->mode->fb_base;
 		SCREEN.width = GOP->mode->info->width;
 		SCREEN.height = GOP->mode->info->height;
 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
-		for (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++)
-			if (platforms[i]->fb_base == SCREEN.base)
-				PLAT = platforms[i];
-		if (PLAT == &platform_qemu_virt)
-			ramfb_phone_screen();
+#ifndef LOADER_TARGET_PA3Q
+		if (PLAT == &platform_qemu_virt) {
+			for (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++)
+				if (platforms[i]->fb_base == SCREEN.base)
+					PLAT = platforms[i];
+			if (PLAT == &platform_qemu_virt)
+				ramfb_phone_screen();
+		}
+#endif
 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
 	}
 	print("platform %s\n", PLAT->name);
