@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import struct
@@ -39,7 +40,10 @@ def t4_01_live_s25_ultra_capture_probe_and_docs_workflow(ctx: RunContext) -> tup
     if not ok_adb:
         return False, f"Live ADB unavailable: {msg_adb}"
 
-    found, err, rc, cap_blob = _run_inspect_isolated(ctx)
+    inspect_env = os.environ.copy()
+    inspect_env.pop("PA3Q_OUT_DIR", None)
+    inspect_env.pop("OUT_DIR", None)
+    found, err, rc, cap_blob = _run_inspect_isolated(ctx, env=inspect_env)
     if not found:
         return False, err
     if rc != 0:
@@ -169,9 +173,20 @@ def t4_02_full_pa3q_bootloader_and_packaging_pipeline(ctx: RunContext) -> tuple[
             if macro not in fdf_txt:
                 return False, f"pa3q.fdf missing parameterized FD macro {macro}"
         devbuild_txt = devbuild_p.read_text(encoding="utf-8", errors="replace")
-        for var in ("FD_BASE", "FD_SIZE", "FD_BLOCKS"):
-            if f'"{var}"' not in devbuild_txt:
-                return False, f"DeviceBuild.py missing pre-build guard for {var}"
+        try:
+            dev_ast = ast.parse(devbuild_txt)
+        except SyntaxError as exc:
+            return False, f"DeviceBuild.py syntax error: {exc}"
+        prebuild_node = next(
+            (n for n in ast.walk(dev_ast) if isinstance(n, ast.FunctionDef) and n.name == "PlatformPreBuild"),
+            None,
+        )
+        if prebuild_node is None:
+            return False, "DeviceBuild.py missing PlatformPreBuild method"
+        prebuild_body = ast.get_source_segment(devbuild_txt, prebuild_node) or ""
+        for tok in ("FD_BASE", "FD_SIZE", "FD_BLOCKS", "PakalaPkg", "Binaries", "pa3q.dtb", "raise RuntimeError"):
+            if tok not in prebuild_body:
+                return False, f"DeviceBuild.py missing pre-build guard for {tok!r} in PlatformPreBuild"
         # Isolated synthetic non-SM8250 constants used only inside IsolatedWorkspace
         fd_base = 0xA0000000
         fd_size = 0x300000
@@ -194,12 +209,68 @@ def t4_02_full_pa3q_bootloader_and_packaging_pipeline(ctx: RunContext) -> tuple[
             if unguarded_cfg.returncode == 0 or "UNVERIFIED SM8750 configuration map" not in unguarded_cfg.combined:
                 return False, f"ConfigurationMapLib.c failed PA3Q_CONFIGMAP_VERIFIED guard: {unguarded_cfg.combined}"
 
+            # Empirically execute DeviceBuild.PlatformBuilder.PlatformPreBuild with stubbed edk2toolext
+            prebuild_probe = (
+                "import importlib.util, sys, types\n"
+                "from pathlib import Path\n"
+                "for name in ('edk2toolext','edk2toolext.environment','edk2toolext.environment.shell_environment',\n"
+                "'edk2toolext.environment.uefi_build','edk2toolext.invocables','edk2toolext.invocables.edk2_platform_build',\n"
+                "'edk2toolext.invocables.edk2_pr_eval','edk2toolext.invocables.edk2_setup','edk2toolext.invocables.edk2_update',\n"
+                "'edk2toolext.invocables.edk2_parse','edk2toollib','edk2toollib.utility_functions'):\n"
+                "  sys.modules[name] = types.ModuleType(name)\n"
+                "sys.modules['edk2toolext.environment.uefi_build'].UefiBuilder = type('UefiBuilder', (), {'__init__': lambda self: None})\n"
+                "sys.modules['edk2toolext.invocables.edk2_platform_build'].BuildSettingsManager = type('BuildSettingsManager', (), {})\n"
+                "sys.modules['edk2toolext.invocables.edk2_pr_eval'].PrEvalSettingsManager = type('PrEvalSettingsManager', (), {})\n"
+                "sys.modules['edk2toolext.invocables.edk2_setup'].SetupSettingsManager = type('SetupSettingsManager', (), {})\n"
+                "sys.modules['edk2toolext.invocables.edk2_setup'].RequiredSubmodule = lambda *a, **k: None\n"
+                "sys.modules['edk2toolext.invocables.edk2_update'].UpdateSettingsManager = type('UpdateSettingsManager', (), {})\n"
+                "sys.modules['edk2toolext.invocables.edk2_parse'].ParseSettingsManager = type('ParseSettingsManager', (), {})\n"
+                "sys.modules['edk2toollib.utility_functions'].RunCmd = lambda *a, **k: 0\n"
+                "spec = importlib.util.spec_from_file_location('devbuild_mod', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "root = Path(sys.argv[2])\n"
+                "empty_root = root / 'empty_uefi_root'\n"
+                "empty_root.mkdir(parents=True, exist_ok=True)\n"
+                "mod.CommonPlatform.WorkspaceRoot = str(empty_root)\n"
+                "pb = mod.PlatformBuilder()\n"
+                "class _Env:\n"
+                "  def __init__(self, d): self._d = d\n"
+                "  def GetValue(self, k): return self._d.get(k, '')\n"
+                "pb.env = _Env({})\n"
+                "try:\n"
+                "  pb.PlatformPreBuild()\n"
+                "  raise SystemExit('PlatformPreBuild did not fail on empty root/env')\n"
+                "except RuntimeError as exc:\n"
+                "  msg = str(exc)\n"
+                "  for req in ('PakalaPkg', 'Binaries/pa3q', 'pa3q.dtb', 'FD_BASE', 'FD_SIZE', 'FD_BLOCKS'):\n"
+                "    assert req in msg, f'missing {req} in {msg}'\n"
+                "(empty_root / 'Silicon/Qualcomm/PakalaPkg').mkdir(parents=True)\n"
+                "(empty_root / 'Binaries/pa3q').mkdir(parents=True)\n"
+                "(empty_root / 'Resources/DTBs').mkdir(parents=True)\n"
+                "(empty_root / 'Resources/DTBs/pa3q.dtb').write_bytes(b'dtb')\n"
+                "try:\n"
+                "  pb.PlatformPreBuild()\n"
+                "  raise SystemExit('PlatformPreBuild did not fail when FD_* unset')\n"
+                "except RuntimeError as exc:\n"
+                "  msg = str(exc)\n"
+                "  for req in ('FD_BASE', 'FD_SIZE', 'FD_BLOCKS'):\n"
+                "    assert req in msg, f'missing {req} in {msg}'\n"
+                "pb.env = _Env({'FD_BASE': '0xA0000000', 'FD_SIZE': '0x300000', 'FD_BLOCKS': '0x300'})\n"
+                "assert pb.PlatformPreBuild() == 0\n"
+            )
+            pb_res = run_cmd(["python3", "-c", prebuild_probe, str(devbuild_p), str(ws.path)], cwd=ws.path)
+            if pb_res.returncode != 0:
+                return False, f"DeviceBuild.py PlatformPreBuild runtime guard check failed: {pb_res.combined}"
+
         ws.copy_rel("common")
         _pre, fd, dtb = _prepare_mkxnuimg_ws(ws, fd_size)
+        (ws.path / "xnuloader/loader.efi").unlink(missing_ok=True)
+        (ws.path / "xnuloader/loader.obj").unlink(missing_ok=True)
 
         # Build loader via common/build.sh pa3q
         build_env = env_with_lld()
-        for var in ("PAYLOAD_BASE", "LOADER_TARGET", "UEFI_TARGET", "DEVICE", "XL_DEVICE", "KIND"):
+        for var in ("PAYLOAD_BASE", "LOADER_TARGET", "UEFI_TARGET", "DEVICE", "XL_DEVICE", "KIND", "LLD_LINK"):
             build_env.pop(var, None)
         build_env["SKIP"] = "kernel images boot"
         b_res = run_cmd(
@@ -327,8 +398,10 @@ int main(void) {{
         # F4 dual-target xnuloader build parity (PA3Q vs z3q/default)
         ws.copy_rel("xnuloader")
         for target in ("PA3Q", "z3q", None):
+            (ws.path / "xnuloader/loader.efi").unlink(missing_ok=True)
+            (ws.path / "xnuloader/loader.obj").unlink(missing_ok=True)
             ldr_env = env_with_lld()
-            for var in ("PAYLOAD_BASE", "DEVICE", "XL_DEVICE", "KIND"):
+            for var in ("PAYLOAD_BASE", "DEVICE", "XL_DEVICE", "KIND", "LLD_LINK"):
                 ldr_env.pop(var, None)
             if target is not None:
                 ldr_env["LOADER_TARGET"] = target
@@ -341,8 +414,11 @@ int main(void) {{
             ok_efi, msg_efi = verify_pe32_efi(efi_p)
             if not ok_efi:
                 return False, f"xnuloader LOADER_TARGET={target!r} invalid EFI: {msg_efi}"
-            if target == "PA3Q" and b"pa3q" not in efi_p.read_bytes():
+            efi_bytes = efi_p.read_bytes()
+            if target == "PA3Q" and b"pa3q" not in efi_bytes:
                 return False, "xnuloader LOADER_TARGET=PA3Q missing 'pa3q' platform bytes"
+            if target != "PA3Q" and b"pa3q" in efi_bytes:
+                return False, f"xnuloader LOADER_TARGET={target!r} unexpectedly contains 'pa3q' platform bytes"
 
         # F6 xl A/B + Odin protection & tools/darwin-write.py sda38 refusal
         ws.copy_rel("common")

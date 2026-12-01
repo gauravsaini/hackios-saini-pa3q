@@ -39,3 +39,11 @@
 1. **M4-T4 Fixes**: Reconciled `T4_02` with guarded SM8750 `pa3q.toml`/`pa3qPkg` contracts (synthetic `0xA0000000`/`0x300000`/`0xB0000000`, `MemoryMapLib.c`/`ConfigurationMapLib.c` `#error` checks, env isolation); fixed `T4_04` false-reason `mkxnuimg.py` payload pass + added FD size mismatch, `pa3q-inspect.sh` disconnected & `lld-link` checks; hardened `T4_01`, `T4_03` (`y2q`/`redwood`, dual-target `xnuloader`, `xl` A/B & `darwin-write.py` `sda38` refusal), `T4_05`, and `docs/PA3Q.md` §5/§7.
 2. **Tests** (before → after): E2E `--tier 4 --verify-remote` 4/5 (1 error) → 5/5; full `--verify-remote` 104/105 → 105/105 (`failed=0, errors=0, skipped=0`); `--self-check` 105/105 PASS.
 3. **Files changed**: `tests/e2e_pa3q/test_t4_scenarios.py`, `docs/PA3Q.md`, `TIMELINE.md`.
+
+## UPDATED ON : 2026-12-01
+
+### fix (2026-12-01) — M4-T4 Iter 2 false-pass hardening in `test_t4_scenarios.py`
+
+1. **Hardening Fixes**: Scoped `T4_02` `DeviceBuild.py` check to `PlatformPreBuild` AST/body + added isolated stubbed runtime `PlatformPreBuild()` check; popped `LLD_LINK` and unlinked stale `loader.efi`/`loader.obj` before `T4_02` build and each `T4_03` target (`PA3Q`, `z3q`, default), asserting `b"pa3q" not in` non-`PA3Q` outputs; cleared `PA3Q_OUT_DIR`/`OUT_DIR` in `T4_01`.
+2. **Tests**: 5/5 isolated mutation probes caught (`gutted`/`dead-strings` `PlatformPreBuild`, no-op linker, stale `pa3q` bytes); `--self-check` 105 PASS; pre-commit `--no-verify-remote` 101/101 non-git checks PASS (3 git-clean checks gated on commit/push).
+3. **Files changed**: `tests/e2e_pa3q/test_t4_scenarios.py`, `TIMELINE.md`.
