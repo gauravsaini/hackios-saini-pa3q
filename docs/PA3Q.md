@@ -26,6 +26,11 @@ ro.soc.model=SM8750
 ro.boot.bootdevice=1d84000.ufshc
 ro.build.version.release=17
 ro.build.version.sdk=37
+ro.build.version.sdk_full=37.0
+ro.build.version.oneui=90000
+ro.product.cpu.pagesize.max=16384
+ro.product.build.no_bionic_page_size_macro=true
+getconf PAGESIZE=4096
 ro.build.display.id=CP2A.260605.016.S938BXXUDDZJB
 ro.build.fingerprint=samsung/pa3qxxx/pa3q:17/CP2A.260605.016/S938BXXUDDZJB_OXMDDZJB:user/release-keys
 ro.vendor.build.fingerprint=samsung/pa3qxxx/pa3q:15/AP3A.240905.015.A2/S938BXXUDDZJB:user/release-keys
@@ -196,5 +201,5 @@ All host-verifiable components for `pa3q` (`SM-S938B`) run reproducibly up to th
 6. **XNU Build Input Check (`./xnu-build.sh --check`)**:
    - Exits `1` listing the exact 8 missing external inputs: `xnu-src/.../MakeInc.def`, `~/theos/sdks/iPhoneOS16.5.sdk`, `~/theos/toolchain/linux/iphone/bin/ld`, `xnu-deps/sdk/iPhoneOS16.5.xnu.sdk`, `libfirehose_kernel.a`, `libpthread_kext.a`, `xnu-deps/host/bin/ld64`, and `xnu-deps/host/bin/migcom`.
 7. **E2E Verification Suite (`tests/e2e_pa3q/run.sh`)**:
-   - `bash tests/e2e_pa3q/run.sh --self-check` passes (`SELF-CHECK: PASS (105 tests registered)`: `45` Tier 1 + `45` Tier 2 + `10` Tier 3 + `5` Tier 4, `py_compile`, `IsolatedWorkspace`, negative `adb` probe).
-   - `bash tests/e2e_pa3q/run.sh --verify-remote` passes `105/105` (`total=105 passed=105 failed=0 errors=0 skipped=0`, `repo_polluted=False`), exercising live `adb` capture/probe on `SM-S938B`, `pa3q.conf`, `xnuloader`, `pa3qPkg` (`PA3Q_MEMMAP_VERIFIED` / `PA3Q_CONFIGMAP_VERIFIED` / `#[uefi_fd]`), `mkxnuimg.py` / `xl` / `darwin-write.py` A/B & `sda38` safety, XNU `pa3q` platform/UFS/FB gating, APFS checks, `TIMELINE.md`, and `gauravsaini/hackios-saini` git remote parity.
+   - `bash tests/e2e_pa3q/run.sh --self-check` passes (`SELF-CHECK: PASS (108 tests registered)`: `48` Tier 1 + `45` Tier 2 + `10` Tier 3 + `5` Tier 4, `py_compile`, `IsolatedWorkspace`, negative `adb` probe).
+   - `bash tests/e2e_pa3q/run.sh --verify-remote` passes `108/108` (`total=108 passed=108 failed=0 errors=0 skipped=0`, `repo_polluted=False`), exercising serial-targeted `adb -s <serial>` capture/probe on `SM-S938B` (including One UI 9 / page-size / Knox `--user 0`), `tools/android/build.sh` (`f2fs-resize` static ARM64 ELF + non-destructive execution + zero `logcat -b crash`), `common/setup.sh` (`find_lld_link`), `pa3q.conf`, `xnuloader`, `pa3qPkg` (`PA3Q_MEMMAP_VERIFIED` / `PA3Q_CONFIGMAP_VERIFIED` / `#[uefi_fd]`), `mkxnuimg.py` / `xl` / `darwin-write.py` A/B & `sda38` safety, XNU `pa3q` platform/UFS/FB gating, APFS checks, `TIMELINE.md`, and `gauravsaini/hackios-saini` git remote parity.

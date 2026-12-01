@@ -12,7 +12,9 @@ from harness import (
     TestCase,
     adb_disconnected_env,
     adb_live_pa3q,
+    adb_logcat_crash_snapshot,
     env_with_lld,
+    resolve_pa3q_adb_serial,
     run_cmd,
     verify_aarch64_elf,
 )
@@ -27,24 +29,33 @@ def _find_probe_entrypoint(repo_root: Path) -> tuple[Path | None, Path | None]:
     return script, (probe_c if probe_c.is_file() else None)
 
 
-def _run_device_shell_probe(script_body: str, env: dict[str, str] | None = None) -> tuple[int, str]:
+def _run_device_shell_probe(
+    script_body: str,
+    env: dict[str, str] | None = None,
+    serial: str | None = None,
+) -> tuple[int, str]:
     """Push a temporary non-destructive probe script to /data/local/tmp, run it, and always remove it."""
+    target_serial = serial
+    if not target_serial:
+        target_serial, serial_msg = resolve_pa3q_adb_serial(env=env)
+        if not target_serial:
+            return 1, serial_msg
     remote_path = f"/data/local/tmp/e2e_pa3q_probe_{os.getpid()}.sh"
     with IsolatedWorkspace(prefix="e2e_f2_probe_") as ws:
         local_sh = ws.path / "probe.sh"
         local_sh.write_text(script_body, encoding="utf-8")
         try:
-            push = run_cmd(["adb", "push", str(local_sh), remote_path], env=env, timeout=15)
+            push = run_cmd(["adb", "-s", target_serial, "push", str(local_sh), remote_path], env=env, timeout=15)
             if push.returncode != 0:
                 return push.returncode, f"adb push failed: {push.combined}"
             exec_res = run_cmd(
-                ["adb", "shell", f"chmod 0755 {remote_path} && sh {remote_path}"],
+                ["adb", "-s", target_serial, "shell", f"chmod 0755 {remote_path} && sh {remote_path}"],
                 env=env,
                 timeout=20,
             )
             return exec_res.returncode, exec_res.combined
         finally:
-            run_cmd(["adb", "shell", f"rm -f {remote_path}"], env=env, timeout=10)
+            run_cmd(["adb", "-s", target_serial, "shell", f"rm -f {remote_path}"], env=env, timeout=10)
 
 
 def f2_t1_01_m1_probe_runs_under_shell_context(ctx: RunContext) -> tuple[bool, str]:
@@ -154,21 +165,82 @@ def f2_t1_05_probe_leaves_zero_tmp_artifacts(ctx: RunContext) -> tuple[bool, str
     script, _ = _find_probe_entrypoint(ctx.repo_root)
     if script is None:
         return False, "Missing M1 probe script: tools/android/pa3q-inspect.sh"
-    ok_adb, msg_adb, _ = adb_live_pa3q()
+    ok_adb, msg_adb, props = adb_live_pa3q()
     if not ok_adb:
         return False, f"Live ADB unavailable: {msg_adb}"
 
-    res = run_cmd(["adb", "shell", "ls -1 /data/local/tmp 2>/dev/null"])
+    res = run_cmd(["adb", "-s", props["serial"], "shell", "ls -1 /data/local/tmp 2>/dev/null"])
     if res.returncode != 0:
         return False, f"failed to list /data/local/tmp: {res.combined}"
     leftover = [
         ln.strip()
         for ln in res.stdout.splitlines()
-        if ln.strip() and ("pa3q" in ln.lower() or "e2e_pa3q" in ln.lower())
+        if ln.strip() and ("pa3q" in ln.lower() or "e2e_pa3q" in ln.lower() or "e2e_f2fs_resize" in ln.lower())
     ]
     if leftover:
         return False, f"leftover probe files found in /data/local/tmp: {leftover}"
     return True, "zero leftover pa3q/e2e probe files in /data/local/tmp"
+
+
+def f2_t1_06_android_build_sh_f2fs_resize_runs_on_pa3q_zero_crash(ctx: RunContext) -> tuple[bool, str]:
+    build_sh = ctx.repo_root / "tools/android/build.sh"
+    if not build_sh.is_file():
+        return False, f"Missing artifact: {build_sh}"
+    ok_adb, msg_adb, props = adb_live_pa3q()
+    if not ok_adb:
+        return False, f"Live ADB unavailable: {msg_adb}"
+    serial = props["serial"]
+
+    with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f2_f2fs_") as ws:
+        ws.copy_rel("tools/android")
+        out_bin = ws.path / "tools/android/f2fs-resize"
+        out_bin.unlink(missing_ok=True)
+        # Run with host environment (without injecting lld@21 into PATH) so build.sh discovery is tested
+        bld_env = os.environ.copy()
+        bld_env.pop("LD_LLD", None)
+        bld = run_cmd(["bash", str(ws.path / "tools/android/build.sh")], cwd=ws.path / "tools/android", env=bld_env, timeout=30)
+        if bld.returncode != 0:
+            return False, f"tools/android/build.sh failed (rc={bld.returncode}): {bld.combined}"
+        ok_elf, elf_msg = verify_aarch64_elf(out_bin, expect_static=True)
+        if not ok_elf:
+            return False, f"tools/android/build.sh output invalid: {elf_msg}"
+
+        ok_before, crash_before, crash_before_err = adb_logcat_crash_snapshot(serial)
+        if not ok_before:
+            return False, crash_before_err
+
+        remote_bin = f"/data/local/tmp/.e2e_f2fs_resize_{os.getpid()}"
+        try:
+            push = run_cmd(["adb", "-s", serial, "push", str(out_bin), remote_bin], timeout=15)
+            if push.returncode != 0:
+                return False, f"adb -s {serial} push failed: {push.combined}"
+            chm = run_cmd(["adb", "-s", serial, "shell", f"chmod 755 '{remote_bin}'"], timeout=10)
+            if chm.returncode != 0:
+                return False, f"chmod failed on {remote_bin}: {chm.combined}"
+
+            # Non-destructive usage and argument-validation execution (never opens block devices)
+            u_res = run_cmd(["adb", "-s", serial, "shell", f"'{remote_bin}'"], timeout=10)
+            if u_res.returncode != 2 or "usage: f2fs-resize MOUNTPOINT BLOCKS|probe" not in u_res.combined:
+                return False, f"unexpected usage response (rc={u_res.returncode}): {u_res.combined}"
+
+            b_res = run_cmd(["adb", "-s", serial, "shell", f"'{remote_bin}' /data/local/tmp invalid_blocks"], timeout=10)
+            if b_res.returncode != 2 or "BLOCKS is a number of 4 KB blocks" not in b_res.combined:
+                return False, f"unexpected bad-blocks response (rc={b_res.returncode}): {b_res.combined}"
+        finally:
+            run_cmd(["adb", "-s", serial, "shell", f"rm -f '{remote_bin}'"], timeout=10)
+
+        chk = run_cmd(["adb", "-s", serial, "shell", "ls -1 /data/local/tmp 2>/dev/null"], timeout=10)
+        if chk.returncode != 0 or f".e2e_f2fs_resize_{os.getpid()}" in chk.stdout:
+            return False, f"cleanup failed for {remote_bin}: {chk.stdout}"
+
+        ok_after, crash_after, crash_after_err = adb_logcat_crash_snapshot(serial)
+        if not ok_after:
+            return False, crash_after_err
+        new_crashes = crash_after[len(crash_before):] if len(crash_after) >= len(crash_before) else crash_after
+        if new_crashes or any(tok in "\n".join(crash_after) for tok in ("f2fs-resize", "pa3q-probe", "/data/local/tmp")):
+            return False, f"unexpected crash entries in adb -s {serial} logcat -d -b crash: {new_crashes or crash_after}"
+
+    return True, f"tools/android/build.sh built static ARM64 ELF ({elf_msg}), executed cleanly on {serial}, zero logcat crashes"
 
 
 def f2_t2_01_disconnected_serial_probe_fails_cleanly(ctx: RunContext) -> tuple[bool, str]:
@@ -200,10 +272,10 @@ def f2_t2_02_forbidden_device_paths_denied(ctx: RunContext) -> tuple[bool, str]:
 
 
 def f2_t2_03_missing_remote_probe_binary_fails_127(ctx: RunContext) -> tuple[bool, str]:
-    ok_adb, msg_adb, _ = adb_live_pa3q()
+    ok_adb, msg_adb, props = adb_live_pa3q()
     if not ok_adb:
         return False, f"Live ADB unavailable: {msg_adb}"
-    res = run_cmd(["adb", "shell", "/data/local/tmp/nonexistent_pa3q_probe_0000"])
+    res = run_cmd(["adb", "-s", props["serial"], "shell", "/data/local/tmp/nonexistent_pa3q_probe_0000"])
     if res.returncode == 0:
         return False, "executing nonexistent /data/local/tmp binary unexpectedly returned 0"
     return True, f"missing remote probe binary failed cleanly (rc={res.returncode})"
@@ -246,14 +318,14 @@ def f2_t2_04_freestanding_arm64_android_binary_builds(ctx: RunContext) -> tuple[
 
 
 def f2_t2_05_cleanup_after_failed_device_probe(ctx: RunContext) -> tuple[bool, str]:
-    ok_adb, msg_adb, _ = adb_live_pa3q()
+    ok_adb, msg_adb, props = adb_live_pa3q()
     if not ok_adb:
         return False, f"Live ADB unavailable: {msg_adb}"
     probe = "#!/system/bin/sh\ncat /sys/firmware/fdt >/dev/null 2>&1 || exit 42\n"
-    rc, _ = _run_device_shell_probe(probe)
+    rc, _ = _run_device_shell_probe(probe, serial=props["serial"])
     if rc == 0:
         return False, "expected non-zero exit from forbidden probe step"
-    chk = run_cmd(["adb", "shell", "ls -1 /data/local/tmp 2>/dev/null"])
+    chk = run_cmd(["adb", "-s", props["serial"], "shell", "ls -1 /data/local/tmp 2>/dev/null"])
     leftover = [ln for ln in chk.stdout.splitlines() if "e2e_pa3q_probe_" in ln]
     if leftover:
         return False, f"cleanup failed after negative probe: {leftover}"
@@ -266,6 +338,7 @@ TESTS: list[TestCase] = [
     TestCase("F2_T1_03", 1, "F2", "probe verifies CONFIG_ARM64_4K_PAGES=y & VA_BITS=39", f2_t1_03_probe_verifies_4k_pages_and_va39),
     TestCase("F2_T1_04", 1, "F2", "probe verifies flash.locked=1 & readable vendor/boot_a paths", f2_t1_04_probe_verifies_lock_and_readable_vendor_paths),
     TestCase("F2_T1_05", 1, "F2", "zero leftover pa3q/e2e probe artifacts in /data/local/tmp", f2_t1_05_probe_leaves_zero_tmp_artifacts),
+    TestCase("F2_T1_06", 1, "F2", "tools/android/build.sh builds static f2fs-resize & executes cleanly on pa3q with zero logcat crash", f2_t1_06_android_build_sh_f2fs_resize_runs_on_pa3q_zero_crash),
     TestCase("F2_T2_01", 2, "F2", "disconnected ANDROID_SERIAL probe fails cleanly", f2_t2_01_disconnected_serial_probe_fails_cleanly),
     TestCase("F2_T2_02", 2, "F2", "blocked /sys/firmware/fdt & /dev/block/sda denied cleanly", f2_t2_02_forbidden_device_paths_denied),
     TestCase("F2_T2_03", 2, "F2", "nonexistent remote probe binary exits non-zero", f2_t2_03_missing_remote_probe_binary_fails_127),

@@ -160,22 +160,26 @@ id
 uname -a
 printf 'getenforce=%s\n' "$(getenforce 2>&1)"
 printf 'which_su=%s\n' "$(which su 2>&1 || echo 'not_found')"
+printf 'getconf PAGESIZE=%s\n' "$(getconf PAGESIZE 2>&1)"
 printf '\n# curated properties\n'
 for p in \
 	ro.product.device ro.product.model ro.product.name ro.product.brand ro.product.manufacturer \
 	ro.product.board ro.board.platform ro.hardware ro.hardware.egl ro.hardware.vulkan \
 	ro.soc.manufacturer ro.soc.model ro.boot.bootdevice \
-	ro.build.version.release ro.build.version.sdk ro.build.version.security_patch \
+	ro.build.version.release ro.build.version.sdk ro.build.version.sdk_full ro.build.version.oneui \
+	ro.build.version.security_patch \
 	ro.build.display.id ro.build.fingerprint ro.vendor.build.fingerprint \
 	ro.bootloader ro.baseband ro.build.PDA ro.build.changelist \
 	ro.boot.flash.locked ro.boot.verifiedbootstate ro.boot.vbmeta.device_state \
 	ro.boot.vbmeta.avb_version ro.boot.vbmeta.device ro.boot.vbmeta.digest \
 	ro.boot.vbmeta.hash_alg ro.boot.vbmeta.size ro.boot.veritymode ro.boot.veritymode.managed \
-	ro.boot.warranty_bit ro.boot.kg.bit ro.boot.kg.ap knox.kg.state \
+	ro.boot.warranty_bit ro.boot.kg.bit ro.boot.kg.ap knox.kg.state persist.sys.knox.userinfo \
 	ro.boot.slot_suffix ro.build.ab_update ro.product.ab_ota_partitions \
 	ro.crypto.state sys.oem_unlock_allowed ro.debuggable ro.secure \
 	ro.boot.em.did ro.boot.revision ro.boot.hypervisor.protected_vm.supported \
-	ro.product.cpu.abi ro.product.cpu.abilist vendor.display.lcd_density \
+	ro.product.cpu.abi ro.product.cpu.abilist \
+	ro.product.cpu.pagesize.max ro.product.build.no_bionic_page_size_macro \
+	vendor.display.lcd_density \
 	persist.vendor.qcom.bluetooth.soc ro.media.xml_variant.codecs; do
 	printf '%s=%s\n' "$p" "$(getprop "$p")"
 done
@@ -183,6 +187,11 @@ printf '\n# settings (read-only)\n'
 for s in oem_unlock_allowed development_settings_enabled adb_enabled adb_wifi_enabled; do
 	printf 'global.%s=%s\n' "$s" "$(settings get global "$s" 2>&1)"
 done
+pm_u0_out=$(pm list packages --user 0 -3 2>&1)
+printf 'pm_user0_thirdparty_count=%s\n' "$(printf '%s\n' "$pm_u0_out" | grep -c '^package:' || true)"
+if printf '%s\n' "$pm_u0_out" | grep -qiE 'Exception|Error:'; then
+	printf 'pm_user0_error=%s\n' "$(printf '%s\n' "$pm_u0_out" | grep -iE 'Exception|Error:' | head -n 1)"
+fi
 sec_end "device-props.txt"
 
 sec_begin "partitions.txt"

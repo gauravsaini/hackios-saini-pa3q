@@ -23,8 +23,7 @@
 # merged into one, with the Galaxy S20+ port on top) needs no second checkout: then only the host
 # is checked.
 set -e
-cd "$(dirname "$(readlink -f "$0")")/.."
-ROOT=$PWD
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
 URL=${USERLAND_URL:-https://github.com/oosexgang/hackios-xnu-userland.git}
 REF=${USERLAND_REF:-main}
 UG=(git --git-dir="$ROOT/.userland.git" --work-tree="$ROOT")
@@ -81,9 +80,15 @@ need qemu-system-aarch64 "to run in QEMU (DEVICE=qemu-virt)"
 need fastboot "to boot a phone"
 need adb "to take a phone's own firmware off it"
 need clang "to build the kernel and the loader (not needed with prebuilt/)"
-need lld-link "to build the loader (not needed with prebuilt/)"
-[ -d "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk" ] ||
-	echo "  theos + iPhoneOS16.5.sdk missing -- needed only to rebuild the kernel and our programs (prebuilt/ has them)"
+if lld_path=$(find_lld_link); then
+	printf '  %-22s %s\n' "lld-link" "$lld_path"
+else
+	printf '  %-22s missing -- needed %s\n' "lld-link" "to build the loader (not needed with prebuilt/; on macOS: brew install lld@21)"
+	MISSING=1
+fi
+theos_dir=${THEOS:-$HOME/theos}
+[ -d "$theos_dir/sdks/iPhoneOS16.5.sdk" ] ||
+	printf '  %-22s missing (%s/sdks/iPhoneOS16.5.sdk) -- needed only to rebuild the kernel and our programs (prebuilt/ has them)\n' "theos + iPhoneOS16.5.sdk" "$theos_dir"
 [ $MISSING = 0 ] && echo "  all there"
 cat <<EOF
 

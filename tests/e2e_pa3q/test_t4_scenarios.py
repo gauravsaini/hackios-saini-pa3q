@@ -17,6 +17,7 @@ from harness import (
     TestCase,
     adb_disconnected_env,
     adb_live_pa3q,
+    adb_logcat_crash_snapshot,
     c_compile_and_run,
     c_syntax_check,
     env_with_lld,
@@ -39,6 +40,10 @@ def t4_01_live_s25_ultra_capture_probe_and_docs_workflow(ctx: RunContext) -> tup
     ok_adb, msg_adb, props = adb_live_pa3q()
     if not ok_adb:
         return False, f"Live ADB unavailable: {msg_adb}"
+    serial = props["serial"]
+    ok_before, crash_before, crash_before_err = adb_logcat_crash_snapshot(serial)
+    if not ok_before:
+        return False, crash_before_err
 
     inspect_env = os.environ.copy()
     inspect_env.pop("PA3Q_OUT_DIR", None)
@@ -48,6 +53,11 @@ def t4_01_live_s25_ultra_capture_probe_and_docs_workflow(ctx: RunContext) -> tup
         return False, err
     if rc != 0:
         return False, f"pa3q-inspect.sh failed (rc={rc}): {cap_blob[:400]}"
+    if "SecurityException" in cap_blob or "pm_user0_error=" in cap_blob:
+        return False, "pa3q-inspect.sh capture hit Knox SecurityException"
+    for field in ("ro.build.version.oneui=", "ro.product.cpu.pagesize.max=", "getconf PAGESIZE="):
+        if field not in cap_blob:
+            return False, f"pa3q-inspect.sh capture missing {field}"
 
     probe = (
         "#!/system/bin/sh\n"
@@ -58,7 +68,7 @@ def t4_01_live_s25_ultra_capture_probe_and_docs_workflow(ctx: RunContext) -> tup
         "gzip -dc /proc/config.gz | grep -q 'CONFIG_ARM64_4K_PAGES=y'\n"
         "echo PROBE_OK\n"
     )
-    p_rc, p_out = _run_device_shell_probe(probe)
+    p_rc, p_out = _run_device_shell_probe(probe, serial=serial)
     if (
         p_rc != 0
         or "PROBE_OK" not in p_out
@@ -68,6 +78,13 @@ def t4_01_live_s25_ultra_capture_probe_and_docs_workflow(ctx: RunContext) -> tup
         or props["flash_locked"] not in p_out
     ):
         return False, f"/data/local/tmp probe failed (rc={p_rc}, locked={props['flash_locked']!r}): {p_out}"
+
+    ok_after, crash_after, crash_after_err = adb_logcat_crash_snapshot(serial)
+    if not ok_after:
+        return False, crash_after_err
+    new_crashes = crash_after[len(crash_before):] if len(crash_after) >= len(crash_before) else crash_after
+    if new_crashes or any(tok in "\n".join(crash_after) for tok in ("f2fs-resize", "pa3q-probe", "/data/local/tmp")):
+        return False, f"crash detected in adb -s {serial} logcat -d -b crash: {new_crashes or crash_after}"
 
     doc = ctx.repo_root / "docs/PA3Q.md"
     if not doc.is_file():
@@ -83,7 +100,7 @@ def t4_01_live_s25_ultra_capture_probe_and_docs_workflow(ctx: RunContext) -> tup
     tl_txt = tl.read_text(encoding="utf-8", errors="replace")
     if not re.findall(r"^## UPDATED ON\s*:\s*\d{4}-\d{2}-\d{2}\b", tl_txt, re.M):
         return False, "TIMELINE.md lacks '## UPDATED ON : YYYY-MM-DD' dated entries"
-    return True, "Scenario 1 passed: live capture + /data/local/tmp probe + docs/PA3Q.md + TIMELINE.md consistent"
+    return True, "Scenario 1 passed: live capture + /data/local/tmp probe + zero logcat crashes + docs/PA3Q.md + TIMELINE.md consistent"
 
 
 def t4_02_full_pa3q_bootloader_and_packaging_pipeline(ctx: RunContext) -> tuple[bool, str]:

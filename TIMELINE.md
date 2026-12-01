@@ -47,3 +47,11 @@
 1. **Hardening Fixes**: Scoped `T4_02` `DeviceBuild.py` check to `PlatformPreBuild` AST/body + added isolated stubbed runtime `PlatformPreBuild()` check; popped `LLD_LINK` and unlinked stale `loader.efi`/`loader.obj` before `T4_02` build and each `T4_03` target (`PA3Q`, `z3q`, default), asserting `b"pa3q" not in` non-`PA3Q` outputs; cleared `PA3Q_OUT_DIR`/`OUT_DIR` in `T4_01`.
 2. **Tests**: 5/5 isolated mutation probes caught (`gutted`/`dead-strings` `PlatformPreBuild`, no-op linker, stale `pa3q` bytes); `--self-check` 105 PASS; pre-commit `--no-verify-remote` 101/101 non-git checks PASS (3 git-clean checks gated on commit/push).
 3. **Files changed**: `tests/e2e_pa3q/test_t4_scenarios.py`, `TIMELINE.md`.
+
+## UPDATED ON : 2026-12-01
+
+### fix (2026-12-01) — M5 Galaxy S25 (`pa3q`) macOS/ADB/Android-17 fixes & E2E verification
+
+1. **M5 Fixes**: Updated `tools/android/build.sh` to resolve `ld.lld` / Homebrew `lld@21` (`--ld-path`); updated `common/setup.sh` to use `find_lld_link` from `common/lib.sh` and refine `theos` output; enhanced `tools/android/pa3q-inspect.sh` (`ro.build.version.oneui`, `ro.product.cpu.pagesize.max`, `no_bionic_page_size_macro`, `getconf PAGESIZE`, Knox `pm --user 0`); updated `tests/e2e_pa3q/` to target `-s <serial>` explicitly and verify `f2fs-resize` + `logcat -d -b crash`.
+2. **Tests** (before → after): `tools/android/build.sh` fail → PASS (`f2fs-resize` runs rc=2 usage on `SM-S938B`, 0 crashes); `common/setup.sh` `lld-link` false negative → PASS; E2E `--self-check` 105 → 108 PASS; `--verify-remote` 108/108 PASS (`tools/apfs/run-tests.sh` PASS).
+3. **Files changed**: `tools/android/{build.sh,pa3q-inspect.sh}`, `common/setup.sh`, `tests/e2e_pa3q/{harness.py,self_check.py,test_f1_adb_capture.py,test_f2_adb_probe.py,test_f3_profile_build.py,test_t3_pairwise.py,test_t4_scenarios.py}`, `docs/PA3Q.md`, `TIMELINE.md`.

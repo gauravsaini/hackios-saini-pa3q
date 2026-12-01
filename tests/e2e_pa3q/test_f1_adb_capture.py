@@ -194,6 +194,25 @@ def f1_t1_05_docs_pa3q_matches_device_reality(ctx: RunContext) -> tuple[bool, st
     return True, f"docs/PA3Q.md present ({len(text)} chars) with verified S25 Ultra properties"
 
 
+def f1_t1_06_capture_records_android17_oneui9_pagesize_and_knox_user0(ctx: RunContext) -> tuple[bool, str]:
+    ok, msg, blob = _get_live_capture(ctx)
+    if not ok:
+        return False, msg
+    if "SecurityException" in blob or "pm_user0_error=" in blob:
+        return False, "pa3q-inspect.sh capture hit Knox SecurityException or pm user-0 error"
+    checks = [
+        (bool(re.search(r"^ro\.build\.version\.oneui=\d+", blob, re.M)), "ro.build.version.oneui"),
+        (bool(re.search(r"^ro\.product\.cpu\.pagesize\.max=\d+", blob, re.M)), "ro.product.cpu.pagesize.max"),
+        (bool(re.search(r"^ro\.product\.build\.no_bionic_page_size_macro=(true|false)", blob, re.M)), "ro.product.build.no_bionic_page_size_macro"),
+        (bool(re.search(r"^getconf PAGESIZE=\d+", blob, re.M)), "getconf PAGESIZE"),
+        (bool(re.search(r"^pm_user0_thirdparty_count=\d+", blob, re.M)), "pm_user0_thirdparty_count"),
+    ]
+    failed = [label for cond, label in checks if not cond]
+    if failed:
+        return False, f"capture missing Android 17 / One UI 9 / page-size / Knox user-0 fields: {failed}"
+    return True, "capture recorded One UI 9, pagesize.max, no_bionic_page_size_macro, getconf PAGESIZE, and clean pm --user 0"
+
+
 def f1_t2_01_disconnected_serial_fails_cleanly(ctx: RunContext) -> tuple[bool, str]:
     found, err, rc, blob = _run_inspect_isolated(ctx, env=adb_disconnected_env())
     if not found:
@@ -218,14 +237,14 @@ def f1_t2_02_missing_adb_in_path_fails_cleanly(ctx: RunContext) -> tuple[bool, s
 
 
 def f1_t2_03_blocked_device_paths_not_fabricated(ctx: RunContext) -> tuple[bool, str]:
-    ok_adb, msg_adb, _ = adb_live_pa3q()
+    ok_adb, msg_adb, props = adb_live_pa3q()
     if not ok_adb:
         return False, f"Live ADB unavailable: {msg_adb}"
     doc = ctx.repo_root / "docs/PA3Q.md"
     if not doc.is_file():
         return False, f"Missing M1 artifact: {doc}"
     res = run_cmd(
-        ["adb", "shell", "cat /sys/firmware/fdt >/dev/null 2>&1; echo FDT=$?; cat /proc/iomem >/dev/null 2>&1; echo IOMEM=$?"]
+        ["adb", "-s", props["serial"], "shell", "cat /sys/firmware/fdt >/dev/null 2>&1; echo FDT=$?; cat /proc/iomem >/dev/null 2>&1; echo IOMEM=$?"]
     )
     if res.returncode != 0:
         return False, f"adb shell probe failed: {res.combined}"
@@ -294,6 +313,7 @@ TESTS: list[TestCase] = [
     TestCase("F1_T1_03", 1, "F1", "capture records SM8750 reserved-memory windows & Linux 6.6.127", f1_t1_03_capture_records_reserved_memory_and_kernel),
     TestCase("F1_T1_04", 1, "F1", "capture records AVB lock & extractability boundary", f1_t1_04_capture_records_lock_and_extractability),
     TestCase("F1_T1_05", 1, "F1", "docs/PA3Q.md records verified S25 Ultra hardware & lock state", f1_t1_05_docs_pa3q_matches_device_reality),
+    TestCase("F1_T1_06", 1, "F1", "capture records Android 17 / One UI 9 / page-size / Knox user-0 props", f1_t1_06_capture_records_android17_oneui9_pagesize_and_knox_user0),
     TestCase("F1_T2_01", 2, "F1", "ANDROID_SERIAL=NONEXISTENT_PA3Q_0000 fails without breaking live ADB", f1_t2_01_disconnected_serial_fails_cleanly),
     TestCase("F1_T2_02", 2, "F1", "restricted PATH without adb fails cleanly with diagnostic", f1_t2_02_missing_adb_in_path_fails_cleanly),
     TestCase("F1_T2_03", 2, "F1", "blocked /sys/firmware/fdt & /proc/iomem never fabricated", f1_t2_03_blocked_device_paths_not_fabricated),

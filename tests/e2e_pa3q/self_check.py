@@ -14,6 +14,7 @@ from harness import (
     TestCase,
     adb_disconnected_env,
     git_status_porcelain,
+    resolve_pa3q_adb_serial,
     run_cmd,
 )
 
@@ -90,9 +91,11 @@ def run_self_check(all_tests: list[TestCase], suite_dir: Path | None = None) -> 
     if not adb_bin:
         record(False, "adb_binary", "adb not found in PATH")
     else:
-        was_live = run_cmd([adb_bin, "get-state"], timeout=8).stdout.strip() == "device"
+        live_serial, _ = resolve_pa3q_adb_serial(adb_bin=adb_bin, timeout=8)
+        state_cmd = [adb_bin, "-s", live_serial, "get-state"] if live_serial else [adb_bin, "get-state"]
+        was_live = run_cmd(state_cmd, timeout=8).stdout.strip() == "device"
         neg = run_cmd([adb_bin, "get-state"], env=adb_disconnected_env(), timeout=8)
-        still_live = (run_cmd([adb_bin, "get-state"], timeout=8).stdout.strip() == "device") if was_live else True
+        still_live = (run_cmd(state_cmd, timeout=8).stdout.strip() == "device") if was_live else True
         record(
             neg.returncode != 0 and still_live,
             "adb_negative_probe",

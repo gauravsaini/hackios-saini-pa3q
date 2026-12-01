@@ -49,6 +49,8 @@ def t3_01_f1_f2_capture_matches_live_probe(ctx: RunContext) -> tuple[bool, str]:
     probe_res = run_cmd(
         [
             "adb",
+            "-s",
+            props["serial"],
             "shell",
             "ls -d /sys/devices/system/cpu/cpu[0-7] | wc -l; "
             "cat /sys/devices/system/cpu/cpu0/regs/identification/midr_el1; "
@@ -69,7 +71,7 @@ def t3_01_f1_f2_capture_matches_live_probe(ctx: RunContext) -> tuple[bool, str]:
 
 
 def t3_02_f1_f3_live_device_matches_pa3q_conf(ctx: RunContext) -> tuple[bool, str]:
-    ok_adb, msg_adb, _ = adb_live_pa3q()
+    ok_adb, msg_adb, props = adb_live_pa3q()
     if not ok_adb:
         return False, f"Live ADB unavailable: {msg_adb}"
     conf = ctx.repo_root / "common/devices/pa3q.conf"
@@ -79,7 +81,7 @@ def t3_02_f1_f3_live_device_matches_pa3q_conf(ctx: RunContext) -> tuple[bool, st
     if res.returncode != 0:
         return False, f"load_device pa3q failed: {res.combined}"
 
-    disp = run_cmd(["adb", "shell", "wm size && ls /dev/block/by-name/boot_a"])
+    disp = run_cmd(["adb", "-s", props["serial"], "shell", "wm size && ls /dev/block/by-name/boot_a"])
     if disp.returncode != 0 or "1440x3120" not in disp.stdout or "boot_a" not in disp.stdout:
         return False, f"live ADB display/slot check failed: {disp.combined}"
     if (

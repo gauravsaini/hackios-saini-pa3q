@@ -9,10 +9,13 @@ import re
 
 from harness import (
     IsolatedWorkspace,
+    LLD21_BIN,
     RunContext,
     TestCase,
     c_syntax_check,
     env_with_lld,
+    find_lld_link,
+    git_status_porcelain,
     normalize_hex,
     run_cmd,
     source_device_conf,
@@ -149,6 +152,39 @@ def f3_t1_05_bootstrap_and_run_accept_pa3q(ctx: RunContext) -> tuple[bool, str]:
     return True, "common/bootstrap.sh and common/run.sh handle pa3q cleanly"
 
 
+def f3_t1_06_setup_sh_detects_lld_link_via_find_lld_link(ctx: RunContext) -> tuple[bool, str]:
+    setup_sh = ctx.repo_root / "common/setup.sh"
+    if not setup_sh.is_file():
+        return False, f"Missing artifact: {setup_sh}"
+    syn = run_cmd(["bash", "-n", str(setup_sh)])
+    if syn.returncode != 0:
+        return False, f"bash -n failed on common/setup.sh: {syn.combined}"
+
+    expected_lld = find_lld_link()
+    if not expected_lld:
+        return False, "lld-link not found on host (expected Homebrew lld@21 or PATH lld-link)"
+
+    env = os.environ.copy()
+    env.pop("LLD_LINK", None)
+    path_parts = [p for p in env.get("PATH", "").split(":") if p and p != str(LLD21_BIN)]
+    env["PATH"] = ":".join(path_parts)
+
+    before = git_status_porcelain(ctx.repo_root)
+    res = run_cmd(["bash", str(setup_sh)], cwd=ctx.repo_root, env=env, timeout=30)
+    after = git_status_porcelain(ctx.repo_root)
+    if before != after:
+        return False, f"common/setup.sh mutated git status: before={before} after={after}"
+    if res.returncode != 0:
+        return False, f"common/setup.sh failed (rc={res.returncode}): {res.combined}"
+    if re.search(r"^\s*lld-link\s+missing\b", res.stdout, re.M):
+        return False, f"common/setup.sh falsely reported lld-link missing:\n{res.stdout}"
+    if expected_lld not in res.stdout:
+        return False, f"common/setup.sh did not report resolved lld-link path {expected_lld!r}:\n{res.stdout}"
+    if "theos + iPhoneOS16.5.sdk" not in res.stdout or "7z" not in res.stdout:
+        return False, f"common/setup.sh missing 7z/theos host check output:\n{res.stdout}"
+    return True, f"common/setup.sh detected lld-link via find_lld_link ({expected_lld}) with zero false negative"
+
+
 def f3_t2_01_load_device_unknown_fails(ctx: RunContext) -> tuple[bool, str]:
     res, _ = source_device_conf(ctx.repo_root, "nonexistent_pa3q_dev_0000")
     if res.returncode == 0:
@@ -245,6 +281,7 @@ TESTS: list[TestCase] = [
     TestCase("F3_T1_03", 1, "F3", "common/build.sh pa3q builds PE32+ loader.efi", f3_t1_03_common_build_pa3q_loader_step),
     TestCase("F3_T1_04", 1, "F3", "z3q/y2q/redwood/qemu-virt profiles still load", f3_t1_04_existing_profiles_load_without_regression),
     TestCase("F3_T1_05", 1, "F3", "bootstrap.sh & run.sh accept pa3q cleanly", f3_t1_05_bootstrap_and_run_accept_pa3q),
+    TestCase("F3_T1_06", 1, "F3", "common/setup.sh detects lld-link via find_lld_link on macOS", f3_t1_06_setup_sh_detects_lld_link_via_find_lld_link),
     TestCase("F3_T2_01", 2, "F3", "load_device rejects nonexistent device", f3_t2_01_load_device_unknown_fails),
     TestCase("F3_T2_02", 2, "F3", "build.sh pa3q fails explicitly on missing inputs", f3_t2_02_build_pa3q_missing_inputs_explicit_error),
     TestCase("F3_T2_03", 2, "F3", "build.sh z3q preserves missing clang/lld-link guard", f3_t2_03_build_z3q_preserves_loader_guard),

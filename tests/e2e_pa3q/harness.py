@@ -185,13 +185,67 @@ def adb_disconnected_env(base_env: dict[str, str] | None = None) -> dict[str, st
     return env
 
 
+def resolve_pa3q_adb_serial(
+    adb_bin: str | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 10,
+) -> tuple[str | None, str]:
+    """Resolve pa3q ADB serial explicitly, matching tools/android/pa3q-inspect.sh:72-94."""
+    active_env = os.environ if env is None else env
+    explicit = active_env.get("ANDROID_SERIAL", "").strip()
+    if explicit:
+        return explicit, "from ANDROID_SERIAL"
+
+    adb_exe = adb_bin or shutil.which("adb", path=active_env.get("PATH"))
+    if not adb_exe:
+        return None, "adb binary not found in PATH"
+
+    dev_res = run_cmd([adb_exe, "devices", "-l"], env=active_env, timeout=timeout)
+    if dev_res.returncode != 0:
+        return None, f"adb devices -l failed (rc={dev_res.returncode}): {dev_res.combined.strip()}"
+
+    lines = []
+    for raw in dev_res.stdout.splitlines()[1:]:
+        parts = raw.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            lines.append(raw.strip())
+
+    if not lines:
+        return None, "no connected adb device in 'device' state"
+    if len(lines) == 1:
+        return lines[0].split()[0], "single connected adb device"
+
+    pa3q_lines = [ln for ln in lines if "device:pa3q" in ln or "model:SM_S938B" in ln]
+    if len(pa3q_lines) == 1:
+        return pa3q_lines[0].split()[0], "matched pa3q/SM_S938B among multiple adb devices"
+    return None, "multiple adb devices connected without unique pa3q/SM_S938B match"
+
+
+def adb_logcat_crash_snapshot(
+    serial: str,
+    adb_bin: str | None = None,
+    timeout: int = 10,
+) -> tuple[bool, list[str], str]:
+    adb_exe = adb_bin or shutil.which("adb")
+    if not adb_exe:
+        return False, [], "adb binary not found in PATH"
+    res = run_cmd([adb_exe, "-s", serial, "logcat", "-d", "-b", "crash"], timeout=timeout)
+    if res.returncode != 0:
+        return False, [], f"adb -s {serial} logcat -d -b crash failed (rc={res.returncode}): {res.combined.strip()}"
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    return True, lines, res.stdout
+
+
 def adb_live_pa3q(timeout: int = 10) -> tuple[bool, str, dict[str, str]]:
     adb_bin = shutil.which("adb")
     if not adb_bin:
         return False, "adb binary not found in PATH", {}
-    st = run_cmd([adb_bin, "get-state"], timeout=timeout)
+    serial, serial_msg = resolve_pa3q_adb_serial(adb_bin=adb_bin, timeout=timeout)
+    if not serial:
+        return False, serial_msg, {}
+    st = run_cmd([adb_bin, "-s", serial, "get-state"], timeout=timeout)
     if st.returncode != 0 or st.stdout.strip() != "device":
-        return False, f"adb get-state failed (rc={st.returncode}): {st.combined.strip()}", {}
+        return False, f"adb -s {serial} get-state failed (rc={st.returncode}): {st.combined.strip()}", {}
 
     props_cmd = (
         "getprop ro.product.device; echo '---'; "
@@ -203,15 +257,16 @@ def adb_live_pa3q(timeout: int = 10) -> tuple[bool, str, dict[str, str]]:
         "id -u; echo '---'; "
         "id -Z 2>/dev/null || id"
     )
-    res = run_cmd([adb_bin, "shell", props_cmd], timeout=timeout)
+    res = run_cmd([adb_bin, "-s", serial, "shell", props_cmd], timeout=timeout)
     if res.returncode != 0:
-        return False, f"adb shell props failed (rc={res.returncode}): {res.combined.strip()}", {}
+        return False, f"adb -s {serial} shell props failed (rc={res.returncode}): {res.combined.strip()}", {}
 
     parts = [p.strip() for p in res.stdout.split("---")]
     if len(parts) < 8:
         return False, f"unexpected adb prop output: {res.stdout!r}", {}
 
     props = {
+        "serial": serial,
         "device": parts[0],
         "model": parts[1],
         "name": parts[2],
@@ -227,7 +282,7 @@ def adb_live_pa3q(timeout: int = 10) -> tuple[bool, str, dict[str, str]]:
             f"connected device is not SM-S938B/pa3q (got device={props['device']!r}, model={props['model']!r})",
             props,
         )
-    return True, "live SM-S938B (pa3q) online", props
+    return True, f"live SM-S938B (pa3q) online ({serial})", props
 
 
 def verify_pe32_efi(efi_path: Path) -> tuple[bool, str]:
