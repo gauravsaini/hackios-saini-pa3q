@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import struct
 import tomllib
 
 from harness import (
@@ -13,8 +14,10 @@ from harness import (
     SkipTest,
     TARGET_REMOTE_URL,
     TestCase,
+    adb_disconnected_env,
     adb_live_pa3q,
     c_compile_and_run,
+    c_syntax_check,
     env_with_lld,
     git_status_porcelain,
     make_synthetic_dtb,
@@ -25,7 +28,12 @@ from harness import (
     verify_pe32_efi,
 )
 from test_f1_adb_capture import _get_live_capture
-from test_f5_uefi_pa3qpkg import _parse_memory_map_entries
+from test_f5_uefi_pa3qpkg import (
+    EDK2_SHIM_HEADER,
+    PA3Q_EPHEMERAL_MEMMAP_DEFINES,
+    _parse_memory_map_declarations,
+    _parse_memory_map_entries,
+)
 from test_f6_packaging_safety import _prepare_mkxnuimg_ws
 from test_f7_xnu_gating import _extract_c_function
 
@@ -55,7 +63,7 @@ def t3_01_f1_f2_capture_matches_live_probe(ctx: RunContext) -> tuple[bool, str]:
     midr0 = lines[1].lower().replace("0x00000000", "0x")
     midr7 = lines[2].lower().replace("0x00000000", "0x")
     low = blob.lower()
-    if props["model"].lower() not in low or midr0.lstrip("0x") not in low or midr7.lstrip("0x") not in low:
+    if props["model"].lower() not in low or midr0.removeprefix("0x") not in low or midr7.removeprefix("0x") not in low:
         return False, f"F1 capture disagrees with F2 live probe ({midr0}, {midr7})"
     return True, "F1 capture and F2 live device probe agree on SM-S938B, 8 CPUs, and Oryon MIDRs"
 
@@ -114,25 +122,198 @@ def t3_03_f3_f4_common_build_produces_matching_pa3q_efi(ctx: RunContext) -> tupl
 
 
 def t3_04_f4_f5_memory_map_and_loader_image_base_consistent(ctx: RunContext) -> tuple[bool, str]:
+    pkg = ctx.repo_root / "uefi/files/Platforms/Samsung/pa3qPkg"
     toml_path = ctx.repo_root / "uefi/files/Resources/Configs/pa3q.toml"
-    memmap_c = ctx.repo_root / "uefi/files/Platforms/Samsung/pa3qPkg/Library/MemoryMapLib/MemoryMapLib.c"
+    memmap_c = pkg / "Library/MemoryMapLib/MemoryMapLib.c"
+    configmap_c = pkg / "Library/ConfigurationMapLib/ConfigurationMapLib.c"
+    fdf_path = pkg / "pa3q.fdf"
+    devbuild_path = pkg / "DeviceBuild.py"
     conf = ctx.repo_root / "common/devices/pa3q.conf"
-    for p in (toml_path, memmap_c, conf):
+    build_sh = ctx.repo_root / "xnuloader/build.sh"
+    loader_c_path = ctx.repo_root / "xnuloader/loader.c"
+    for p in (toml_path, memmap_c, configmap_c, fdf_path, devbuild_path, conf, build_sh, loader_c_path):
         if not p.is_file():
             return False, f"Missing artifact: {p}"
 
-    toml_data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-    fd_base = toml_data["uefi_fd"]["base"]
-    fd_size = toml_data["uefi_fd"]["size"]
-    entries = _parse_memory_map_entries(memmap_c.read_text(encoding="utf-8", errors="replace"))
-    # Ensure loader ImageBase (0xa1000000) does not collide with any Reserv region and UEFI FD matches MemoryMapLib
+    build_sh_text = build_sh.read_text(encoding="utf-8", errors="replace")
+    m_base = re.search(r"/base:(0x[0-9a-fA-F]+)", build_sh_text)
+    if not m_base:
+        return False, "xnuloader/build.sh missing lld-link /base:0x... ImageBase"
+    loader_base = int(m_base.group(1), 16)
+    if loader_base != 0xA1000000:
+        return False, f"unexpected xnuloader/build.sh ImageBase: {hex(loader_base)} (expected 0xa1000000)"
+
+    loader_c_text = loader_c_path.read_text(encoding="utf-8", errors="replace")
+    m_payload_guard = re.search(
+        r"#ifdef\s+LOADER_TARGET_PA3Q\s+#define\s+PAYLOAD_BASE\s+0ULL\b",
+        loader_c_text,
+    )
+    if not m_payload_guard:
+        return False, "xnuloader/loader.c under #ifdef LOADER_TARGET_PA3Q must define PAYLOAD_BASE 0ULL"
+
+    raw_toml = toml_path.read_text(encoding="utf-8")
+    try:
+        toml_data = tomllib.loads(raw_toml)
+    except tomllib.TOMLDecodeError as exc:
+        return False, f"pa3q.toml invalid TOML: {exc}"
+    active_toml_lines = [
+        ln.strip().lower()
+        for ln in raw_toml.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    for forbidden in ("0x9fc00000", "0x9fd00000", "0xf0000000"):
+        if any(forbidden in ln for ln in active_toml_lines):
+            return False, f"pa3q.toml contains active SM8250 literal {forbidden}"
+
+    res, env_vars = source_device_conf(ctx.repo_root, "pa3q")
+    if res.returncode != 0:
+        return False, f"load_device pa3q failed: {res.combined}"
+    raw_fd_base = env_vars.get("FD_BASE", "").strip()
+    raw_fd_size = env_vars.get("FD_SIZE", "").strip()
+    if bool(raw_fd_base) != bool(raw_fd_size):
+        return False, f"pa3q.conf has partial FD bounds: FD_BASE={raw_fd_base!r}, FD_SIZE={raw_fd_size!r}"
+    forbidden_sm8250 = {0x9FC00000, 0x9FD00000, 0xF0000000}
+    for key in ("FD_BASE", "FD_SIZE", "PAYLOAD_BASE"):
+        val_str = env_vars.get(key, "").strip()
+        if val_str:
+            val_int = normalize_hex(val_str)
+            if val_int is None or val_int <= 0:
+                return False, f"pa3q.conf invalid {key}={val_str!r}"
+            if val_int in forbidden_sm8250:
+                return False, f"pa3q.conf uses forbidden SM8250 literal {key}={hex(val_int)}"
+
+    memmap_text = memmap_c.read_text(encoding="utf-8", errors="replace")
+    decls = _parse_memory_map_declarations(memmap_text)
+    if len(decls) < 18:
+        return False, f"MemoryMapLib.c expected >= 18 declarations, got {len(decls)}"
+    fd_decls = [d for d in decls if d[0] == "UEFI FD"]
+    payload_decls = [d for d in decls if d[0] == "XNU Payload"]
+    if len(fd_decls) != 1 or len(payload_decls) != 1:
+        return False, f"MemoryMapLib.c expected single 'UEFI FD' & 'XNU Payload', got {fd_decls}, {payload_decls}"
+    for name, base_expr, _size_expr, _mtype in decls:
+        b = normalize_hex(base_expr)
+        if b is not None:
+            if b in forbidden_sm8250:
+                return False, f"MemoryMapLib.c uses forbidden SM8250 base {hex(b)} for {name!r}"
+            if b == loader_base:
+                return False, f"MemoryMapLib.c base {hex(b)} for {name!r} equals loader_base"
+
+    entries = _parse_memory_map_entries(memmap_text)
     for name, base, size, mtype in entries:
-        if mtype == "Reserv" and base <= 0xA1000000 < base + size:
-            return False, f"xnuloader ImageBase 0xa1000000 overlaps Reserv region {name}"
-    fd_match = any(base == fd_base and size == fd_size for _n, base, size, _m in entries)
-    if not fd_match:
-        return False, f"MemoryMapLib.c lacks region matching pa3q.toml uefi_fd ({hex(fd_base)}, {hex(fd_size)})"
-    return True, "F4 loader ImageBase & F5 MemoryMapLib/pa3q.toml FD layout are mutually consistent"
+        if mtype == "Reserv" and base <= loader_base < base + size:
+            return False, f"xnuloader ImageBase {hex(loader_base)} overlaps numeric Reserv region {name}"
+
+    _fd_name, mem_fd_base_expr, mem_fd_size_expr, _mem_fd_type = fd_decls[0]
+    _pl_name, mem_pl_base_expr, mem_pl_size_expr, _mem_pl_type = payload_decls[0]
+
+    ephemeral_defines = list(PA3Q_EPHEMERAL_MEMMAP_DEFINES)
+    if "uefi_fd" in toml_data:
+        fd_base = toml_data["uefi_fd"].get("base")
+        fd_size = toml_data["uefi_fd"].get("size")
+        if (
+            isinstance(fd_base, bool)
+            or isinstance(fd_size, bool)
+            or not isinstance(fd_base, int)
+            or not isinstance(fd_size, int)
+            or fd_base <= 0
+            or fd_size <= 0
+        ):
+            return False, f"pa3q.toml [uefi_fd] invalid base/size: {toml_data['uefi_fd']}"
+        if fd_base in forbidden_sm8250 or fd_size in forbidden_sm8250:
+            return False, f"pa3q.toml [uefi_fd] uses forbidden SM8250 value: {toml_data['uefi_fd']}"
+        if fd_base <= loader_base < fd_base + fd_size:
+            return False, f"xnuloader ImageBase {hex(loader_base)} overlaps [uefi_fd] [{hex(fd_base)}..{hex(fd_base + fd_size)})"
+        if raw_fd_base and raw_fd_size:
+            if normalize_hex(raw_fd_base) != fd_base or normalize_hex(raw_fd_size) != fd_size:
+                return False, f"pa3q.conf FD ({raw_fd_base}, {raw_fd_size}) != pa3q.toml ({hex(fd_base)}, {hex(fd_size)})"
+        numeric_ok = any(n == "UEFI FD" and b == fd_base and s == fd_size for n, b, s, _m in entries)
+        symbolic_ok = (
+            "#ifndef PA3Q_MEMMAP_VERIFIED" in memmap_text
+            and mem_fd_base_expr == "PA3Q_FD_BASE"
+            and mem_fd_size_expr == "PA3Q_FD_SIZE"
+        )
+        if not (numeric_ok or symbolic_ok):
+            return False, f"MemoryMapLib.c 'UEFI FD' ({mem_fd_base_expr}, {mem_fd_size_expr}) inconsistent with pa3q.toml ({hex(fd_base)}, {hex(fd_size)})"
+        ephemeral_defines = [
+            d for d in ephemeral_defines if not d.startswith("PA3Q_FD_BASE=") and not d.startswith("PA3Q_FD_SIZE=")
+        ] + [f"PA3Q_FD_BASE={hex(fd_base)}", f"PA3Q_FD_SIZE={hex(fd_size)}"]
+    else:
+        if "#[uefi_fd]" not in raw_toml or "UNVERIFIED" not in raw_toml or "uefiplat.cfg" not in raw_toml:
+            return False, "pa3q.toml omits [uefi_fd] without #[uefi_fd] / UNVERIFIED / uefiplat.cfg boundary markers"
+        if raw_fd_base or raw_fd_size:
+            return False, f"pa3q.conf defines FD_BASE/FD_SIZE ({raw_fd_base!r}, {raw_fd_size!r}) while pa3q.toml omits [uefi_fd]"
+        if mem_fd_base_expr != "PA3Q_FD_BASE" or mem_fd_size_expr != "PA3Q_FD_SIZE":
+            return False, f"MemoryMapLib.c 'UEFI FD' must use (PA3Q_FD_BASE, PA3Q_FD_SIZE), got ({mem_fd_base_expr!r}, {mem_fd_size_expr!r})"
+        if mem_pl_base_expr != "PA3Q_PAYLOAD_BASE" or mem_pl_size_expr != "PA3Q_PAYLOAD_SIZE":
+            return False, f"MemoryMapLib.c 'XNU Payload' must use (PA3Q_PAYLOAD_BASE, PA3Q_PAYLOAD_SIZE), got ({mem_pl_base_expr!r}, {mem_pl_size_expr!r})"
+        fdf_text = fdf_path.read_text(encoding="utf-8", errors="replace")
+        for macro in ("$(FD_BASE)", "$(FD_SIZE)", "$(FD_BLOCKS)"):
+            if macro not in fdf_text:
+                return False, f"pa3q.fdf missing parameterized FD macro {macro}"
+        devbuild_text = devbuild_path.read_text(encoding="utf-8", errors="replace")
+        for var in ("FD_BASE", "FD_SIZE", "FD_BLOCKS"):
+            if f'"{var}"' not in devbuild_text:
+                return False, f"DeviceBuild.py missing pre-build guard for {var}"
+
+    with IsolatedWorkspace(ctx.repo_root, prefix="e2e_t3_45_") as ws:
+        inc_dir = ws.path / "inc"
+        (inc_dir / "Library").mkdir(parents=True)
+        (inc_dir / "Library/MemoryMapLib.h").write_text(EDK2_SHIM_HEADER, encoding="utf-8")
+        (inc_dir / "Library/ConfigurationMapLib.h").write_text("", encoding="utf-8")
+
+        if "uefi_fd" not in toml_data:
+            unguarded_mem = c_syntax_check([memmap_c], include_dirs=[inc_dir], cflags=["-Wall", "-Wextra"])
+            if unguarded_mem.returncode == 0 or "UNVERIFIED SM8750 memory map" not in unguarded_mem.combined:
+                return False, f"MemoryMapLib.c failed PA3Q_MEMMAP_VERIFIED guard: {unguarded_mem.combined}"
+            unguarded_cfg = c_syntax_check([configmap_c], include_dirs=[inc_dir], cflags=["-Wall", "-Wextra"])
+            if unguarded_cfg.returncode == 0 or "UNVERIFIED SM8750 configuration map" not in unguarded_cfg.combined:
+                return False, f"ConfigurationMapLib.c failed PA3Q_CONFIGMAP_VERIFIED guard: {unguarded_cfg.combined}"
+
+        probe_c = """\
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include "MemoryMapLib.c"
+
+int main(void) {
+  EFI_MEMORY_REGION_DESCRIPTOR *desc = NULL;
+  UINT8 count = 0;
+  GetMemoryMap(&desc, &count);
+  if (desc == NULL || count == 0) {
+    fprintf(stderr, "empty GetMemoryMap result\\n");
+    return 1;
+  }
+  for (UINT8 i = 0; i < count; i++) {
+    if (desc[i].Address == 0 || desc[i].Length == 0) {
+      fprintf(stderr, "zero region at %s\\n", desc[i].Name ? desc[i].Name : "<null>");
+      return 2;
+    }
+    int is_protected = (desc[i].MemoryType == Reserv) || (desc[i].Name && strcmp(desc[i].Name, "UEFI FD") == 0);
+    if (is_protected && desc[i].Address <= LOADER_IMAGE_BASE && LOADER_IMAGE_BASE < desc[i].Address + desc[i].Length) {
+      fprintf(stderr, "loader_base 0x%llx overlaps %s [0x%llx..0x%llx)\\n",
+              (unsigned long long)LOADER_IMAGE_BASE,
+              desc[i].Name ? desc[i].Name : "<null>",
+              (unsigned long long)desc[i].Address,
+              (unsigned long long)(desc[i].Address + desc[i].Length));
+      return 3;
+    }
+  }
+  return 0;
+}
+"""
+        ok, comp, run_res = c_compile_and_run(
+            probe_c,
+            ws.path,
+            include_dirs=[inc_dir, memmap_c.parent],
+            defines=[*ephemeral_defines, f"LOADER_IMAGE_BASE={hex(loader_base)}ULL"],
+            cflags=["-Werror"],
+        )
+        if comp.returncode != 0:
+            return False, f"MemoryMapLib.c probe compile failed: {comp.combined}"
+        if not ok or run_res is None:
+            return False, f"MemoryMapLib.c GetMemoryMap() loader_base collision probe failed: {run_res.combined if run_res else 'no run'}"
+
+    return True, "F4 loader ImageBase & F5 MemoryMapLib/ConfigurationMapLib/pa3q.toml layout and guards are mutually consistent"
 
 
 def t3_05_f4_f6_pa3q_efi_to_xnup_to_android_img(ctx: RunContext) -> tuple[bool, str]:
@@ -143,20 +324,42 @@ def t3_05_f4_f6_pa3q_efi_to_xnup_to_android_img(ctx: RunContext) -> tuple[bool, 
     if "LOADER_TARGET_PA3Q" not in loader_c:
         return False, "Missing M2 artifact: LOADER_TARGET_PA3Q"
 
-    _, env_vars = source_device_conf(ctx.repo_root, "pa3q")
-    fd_base = normalize_hex(env_vars.get("FD_BASE", "")) or 0x9FC00000
-    fd_size = normalize_hex(env_vars.get("FD_SIZE", "")) or 0x300000
-    payload_base = normalize_hex(env_vars.get("PAYLOAD_BASE", "")) or 0xF0000000
+    res, env_vars = source_device_conf(ctx.repo_root, "pa3q")
+    if res.returncode != 0:
+        return False, f"load_device pa3q failed: {res.combined}"
+    forbidden_sm8250 = {0x9FC00000, 0x9FD00000, 0xF0000000}
+    raw_fd_base = normalize_hex(env_vars.get("FD_BASE", ""))
+    raw_fd_size = normalize_hex(env_vars.get("FD_SIZE", ""))
+    raw_payload_base = normalize_hex(env_vars.get("PAYLOAD_BASE", ""))
+    if raw_fd_base in forbidden_sm8250 or raw_payload_base in forbidden_sm8250:
+        return False, f"pa3q.conf uses forbidden SM8250 address: FD_BASE={raw_fd_base}, PAYLOAD_BASE={raw_payload_base}"
+    fd_base = raw_fd_base or 0xA0000000
+    fd_size = raw_fd_size or 0x300000
+    payload_base = raw_payload_base or 0xB0000000
 
     with IsolatedWorkspace(ctx.repo_root, prefix="e2e_t3_46_") as ws:
         _pre, fd, dtb = _prepare_mkxnuimg_ws(ws, fd_size)
+        ws.copy_rel("common")
+        ws.copy_rel("xl")
+        ws.copy_rel("tools/darwin-write.py")
+
+        build_env = env_with_lld()
+        build_env.pop("PAYLOAD_BASE", None)
+        build_env["LOADER_TARGET"] = "PA3Q"
         b_res = run_cmd(
             ["bash", str(ws.path / "xnuloader/build.sh")],
             cwd=ws.path / "xnuloader",
-            env={**env_with_lld(), "LOADER_TARGET": "PA3Q"},
+            env=build_env,
         )
         if b_res.returncode != 0:
             return False, f"PA3Q loader build failed: {b_res.combined}"
+        efi_path = ws.path / "xnuloader/loader.efi"
+        ok_efi, msg_efi = verify_pe32_efi(efi_path)
+        if not ok_efi:
+            return False, msg_efi
+        if b"pa3q" not in efi_path.read_bytes():
+            return False, "PA3Q loader.efi missing 'pa3q' platform bytes"
+
         payload = ws.path / "pa3q.xnup"
         p_res = run_cmd(
             [
@@ -164,16 +367,32 @@ def t3_05_f4_f6_pa3q_efi_to_xnup_to_android_img(ctx: RunContext) -> tuple[bool, 
                 str(ws.path / "xnuloader/mkpayload.py"),
                 "-o",
                 str(payload),
-                f"loader.efi={ws.path}/xnuloader/loader.efi",
+                f"loader.efi={efi_path}",
                 "--usb",
             ]
         )
         if p_res.returncode != 0:
             return False, f"mkpayload.py failed: {p_res.combined}"
-        ok_x, msg_x, _ = parse_xnup(payload.read_bytes())
+        ok_x, msg_x, entries = parse_xnup(payload.read_bytes())
         if not ok_x:
             return False, msg_x
+        if "loader.efi" not in entries or entries.get("usb") != b"1\x00":
+            return False, f"XNUP missing expected loader.efi/usb entries: {list(entries.keys())}"
+
         out_img = ws.path / "pa3q.img"
+        mk_env = os.environ.copy()
+        for var in ("DEVICE", "XL_DEVICE", "KIND", "UEFI_FD", "DTB"):
+            mk_env.pop(var, None)
+        mk_env.update(
+            {
+                "UEFI_TARGET": "pa3q",
+                "UEFI_FD": str(fd),
+                "DTB": str(dtb),
+                "FD_BASE": hex(fd_base),
+                "FD_SIZE": hex(fd_size),
+                "PAYLOAD_BASE": hex(payload_base),
+            }
+        )
         mk = run_cmd(
             [
                 "python3",
@@ -184,19 +403,36 @@ def t3_05_f4_f6_pa3q_efi_to_xnup_to_android_img(ctx: RunContext) -> tuple[bool, 
                 str(out_img),
             ],
             cwd=ws.path,
-            env={
-                **os.environ,
-                "UEFI_TARGET": "pa3q",
-                "UEFI_FD": str(fd),
-                "DTB": str(dtb),
-                "FD_BASE": hex(fd_base),
-                "FD_SIZE": hex(fd_size),
-                "PAYLOAD_BASE": hex(payload_base),
-            },
+            env=mk_env,
         )
-        if mk.returncode != 0 or not out_img.is_file() or out_img.read_bytes()[:8] != b"ANDROID!":
+        if mk.returncode != 0 or not out_img.is_file():
             return False, f"mkxnuimg.py pipeline failed: {mk.combined}"
-    return True, "F4 PA3Q loader.efi -> XNUP -> F6 mkxnuimg.py ANDROID! image chain succeeded"
+        raw_img = out_img.read_bytes()
+        if len(raw_img) < 16:
+            return False, f"mkxnuimg.py output truncated ({len(raw_img)} bytes)"
+        magic, kernel_size, _kaddr = struct.unpack_from("<8sII", raw_img, 0)
+        if magic != b"ANDROID!" or kernel_size <= 0 or "payload:" not in mk.stdout:
+            return False, f"mkxnuimg.py output invalid (magic={magic!r}, kernel_size={kernel_size}): {mk.combined}"
+
+        # F4+F6 cross-feature safety: even with PA3Q loader.efi built, xl/darwin-write.py refuse Odin/sda38 paths
+        xl_env = adb_disconnected_env()
+        for var in ("DEVICE", "KIND"):
+            xl_env.pop(var, None)
+        xl_env["XL_DEVICE"] = "pa3q"
+
+        xl_enter = run_cmd(["bash", str(ws.path / "xl"), "enter"], cwd=ws.path, env=xl_env, timeout=15)
+        if xl_enter.returncode == 0 or "odin" not in xl_enter.combined.lower() or "pa3q" not in xl_enter.combined.lower():
+            return False, f"XL_DEVICE=pa3q xl enter failed to refuse Odin device (rc={xl_enter.returncode}): {xl_enter.combined}"
+
+        xl_logdump = run_cmd(["bash", str(ws.path / "xl"), "logdump"], cwd=ws.path, env=xl_env, timeout=15)
+        if xl_logdump.returncode == 0 or "logfs" not in xl_logdump.combined.lower() or "pa3q" not in xl_logdump.combined.lower():
+            return False, f"XL_DEVICE=pa3q xl logdump failed to refuse logfs device (rc={xl_logdump.returncode}): {xl_logdump.combined}"
+
+        dw_res = run_cmd(["python3", str(ws.path / "tools/darwin-write.py"), "check"], cwd=ws.path, env=xl_env, timeout=15)
+        if dw_res.returncode != 2 or "pa3q" not in dw_res.combined.lower() or "sda38" not in dw_res.combined.lower():
+            return False, f"darwin-write.py check failed to refuse pa3q sda38 (rc={dw_res.returncode}): {dw_res.combined}"
+
+    return True, "F4 PA3Q loader.efi -> XNUP -> F6 mkxnuimg.py ANDROID! image & xl/darwin-write.py safety chain succeeded"
 
 
 def t3_06_f3_f6_pa3q_conf_drives_packaging_and_xl_safety(ctx: RunContext) -> tuple[bool, str]:
@@ -212,14 +448,29 @@ def t3_06_f3_f6_pa3q_conf_drives_packaging_and_xl_safety(ctx: RunContext) -> tup
         ws.copy_rel("mkxnuimg.py")
         ws.copy_rel("xl")
         # Driving mkxnuimg.py with pa3q.conf env (without UEFI_FD/DTB) must fail rather than falling back to redwood
-        mk_env = {**os.environ, **env_vars}
-        mk = run_cmd(["python3", str(ws.path / "mkxnuimg.py"), "-o", str(ws.path / "x.img")], cwd=ws.path, env=mk_env)
-        if mk.returncode == 0:
-            return False, "mkxnuimg.py unexpectedly succeeded without pa3q DTB/FD"
-        xl_res = run_cmd(["bash", str(ws.path / "xl"), "--help"], cwd=ws.path, env={**os.environ, "XL_DEVICE": "pa3q"})
+        mk_env = os.environ.copy()
+        for var in ("KIND", "DEVICE", "XL_DEVICE", "UEFI_FD", "DTB"):
+            mk_env.pop(var, None)
+        mk_env.update(env_vars)
+        out_img = ws.path / "x.img"
+        mk = run_cmd(["python3", str(ws.path / "mkxnuimg.py"), "-o", str(out_img)], cwd=ws.path, env=mk_env)
+        if mk.returncode == 0 or out_img.exists() or "cannot package boot image for 'pa3q'" not in mk.combined.lower():
+            return False, f"mkxnuimg.py failed to refuse pa3q packaging cleanly (rc={mk.returncode}, exists={out_img.exists()}): {mk.combined}"
+
+        xl_env = adb_disconnected_env()
+        for var in ("DEVICE", "KIND"):
+            xl_env.pop(var, None)
+        xl_env["XL_DEVICE"] = "pa3q"
+        xl_res = run_cmd(["bash", str(ws.path / "xl"), "--help"], cwd=ws.path, env=xl_env)
         if xl_res.returncode != 0:
             return False, f"XL_DEVICE=pa3q ./xl --help failed: {xl_res.combined}"
-    return True, "F3 pa3q.conf consistently drives F6 mkxnuimg.py refusal & xl profile loading"
+        xl_auto = run_cmd(["bash", str(ws.path / "xl"), "install-autoboot"], cwd=ws.path, env=xl_env, timeout=15)
+        if xl_auto.returncode == 0 or "odin" not in xl_auto.combined.lower() or "pa3q" not in xl_auto.combined.lower():
+            return False, f"XL_DEVICE=pa3q ./xl install-autoboot failed to refuse Odin device (rc={xl_auto.returncode}): {xl_auto.combined}"
+        xl_log = run_cmd(["bash", str(ws.path / "xl"), "logdump"], cwd=ws.path, env=xl_env, timeout=15)
+        if xl_log.returncode == 0 or "logfs" not in xl_log.combined.lower() or "pa3q" not in xl_log.combined.lower():
+            return False, f"XL_DEVICE=pa3q ./xl logdump failed to refuse logfs device (rc={xl_log.returncode}): {xl_log.combined}"
+    return True, "F3 pa3q.conf consistently drives F6 mkxnuimg.py refusal & xl profile/Odin safety"
 
 
 def t3_07_f4_f7_loader_and_xnu_agree_on_pa3q_and_ufs_safety(ctx: RunContext) -> tuple[bool, str]:
@@ -235,10 +486,21 @@ def t3_07_f4_f7_loader_and_xnu_agree_on_pa3q_and_ufs_safety(ctx: RunContext) -> 
     if not fn_exact or not fn_is or not fn_place:
         return False, "failed to extract XNU platform functions"
 
-    # Extract platform_pa3q.name from loader.c and pass it as DT /arm-io device_type to compiled XNU C code!
-    m = re.search(r'static const struct platform platform_pa3q\s*=\s*\{(.*?)\};', loader_c, re.S)
-    if not m or '"pa3q"' not in m.group(1):
+    # Extract platform_pa3q fields from loader.c and pass .name as DT /arm-io device_type to compiled XNU C code!
+    m = re.search(r"static const struct platform platform_pa3q\s*=\s*\{(.*?)\};", loader_c, re.S)
+    if not m:
+        return False, "platform_pa3q struct not found in loader.c"
+    plat_body = m.group(1)
+    name_m = re.search(r'\.name\s*=\s*"([^"]+)"', plat_body)
+    if not name_m or name_m.group(1) != "pa3q":
         return False, 'platform_pa3q in loader.c does not declare .name = "pa3q"'
+    if (
+        not re.search(r"\.darwin_first\s*=\s*0\b", plat_body)
+        or not re.search(r"\.darwin_last\s*=\s*0\b", plat_body)
+        or not re.search(r"\.log_partition\s*=\s*NULL\b", plat_body)
+    ):
+        return False, f"platform_pa3q missing zero darwin / NULL log_partition safety fields: {plat_body}"
+    dt_name = name_m.group(1)
 
     c_code = f"""\
 #include <stdbool.h>
@@ -247,9 +509,9 @@ def t3_07_f4_f7_loader_and_xnu_agree_on_pa3q_and_ufs_safety(ctx: RunContext) -> 
 #include <string.h>
 typedef void *DTEntry;
 #define kSuccess 0
-static const char *g_dt = "pa3q";
+static const char *g_dt = "{dt_name}";
 static int SecureDTLookupEntry(void *p, const char *path, DTEntry *e) {{ (void)p; (void)path; *e = (void*)1; return kSuccess; }}
-static int SecureDTGetProperty(DTEntry e, const char *prop, void const **v, unsigned int *s) {{ (void)e; (void)prop; *v = g_dt; *s = 5; return kSuccess; }}
+static int SecureDTGetProperty(DTEntry e, const char *prop, void const **v, unsigned int *s) {{ (void)e; (void)prop; *v = g_dt; *s = (unsigned int)strlen(g_dt) + 1; return kSuccess; }}
 static uint64_t ufs_darwin_first = 0, ufs_darwin_blocks = 0;
 {fn_exact}
 {fn_is}
@@ -271,13 +533,30 @@ def t3_08_f5_f7_uefi_panel_and_xnu_framebuffer_safety(ctx: RunContext) -> tuple[
     fb_cpp = ctx.repo_root / "xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
     if not dsc.is_file():
         return False, f"Missing M2 artifact: {dsc}"
+    if not fb_cpp.is_file():
+        return False, f"Missing M3 artifact: {fb_cpp}"
+    res, env_vars = source_device_conf(ctx.repo_root, "pa3q")
+    if res.returncode != 0:
+        return False, f"load_device pa3q failed: {res.combined}"
+    if env_vars.get("FB_WIDTH") != "1440" or env_vars.get("FB_HEIGHT") != "3120":
+        return False, f"pa3q.conf unexpected FB dimensions: {env_vars.get('FB_WIDTH')}x{env_vars.get('FB_HEIGHT')}"
+
     dsc_txt = dsc.read_text(encoding="utf-8", errors="replace")
     fb_txt = fb_cpp.read_text(encoding="utf-8", errors="replace")
-    if "PcdFrameBufferWidth|1440" not in dsc_txt or "PcdFrameBufferHeight|3120" not in dsc_txt:
-        return False, "pa3q.dsc missing 1440x3120 framebuffer PCDs"
-    if "pa3q" not in fb_txt or 'redwood_platform_is("y2q")' not in fb_txt:
-        return False, "MiniIOMobileFramebuffer.cpp missing pa3q gating or y2q MDSS guard"
-    return True, "F5 1440x3120 UEFI panel config aligns with F7 MiniIOMobileFramebuffer safety gating"
+    for pcd in ("PcdFrameBufferWidth|1440", "PcdFrameBufferHeight|3120", "PcdFrameBufferColorDepth|32"):
+        if pcd not in dsc_txt:
+            return False, f"pa3q.dsc missing framebuffer PCD {pcd}"
+    if "pa3q" not in fb_txt:
+        return False, "MiniIOMobileFramebuffer.cpp missing pa3q documentation/gating"
+    m_panel = re.search(r"panelInit\s*\([^)]*\)\s*\{.*", fb_txt, re.S)
+    if not m_panel:
+        return False, "MiniIOMobileFramebuffer.cpp missing panelInit()"
+    panel_body = m_panel.group(0)
+    gate_idx = panel_body.find('!redwood_platform_is("y2q")')
+    map_idx = panel_body.find("ml_io_map(MDSS_BASE")
+    if gate_idx < 0 or map_idx < 0 or gate_idx >= map_idx:
+        return False, "MiniIOMobileFramebuffer.cpp panelInit() missing !redwood_platform_is(\"y2q\") gate before ml_io_map(MDSS_BASE, ...)"
+    return True, "F5 1440x3120x32 UEFI panel config aligns with pa3q.conf and F7 MiniIOMobileFramebuffer MDSS safety gating"
 
 
 def t3_09_f7_f8_xnu_apfs_header_and_docs_consistency(ctx: RunContext) -> tuple[bool, str]:
@@ -290,6 +569,8 @@ def t3_09_f7_f8_xnu_apfs_header_and_docs_consistency(ctx: RunContext) -> tuple[b
     res = run_cmd(["bash", str(ctx.repo_root / "tools/apfs/run-tests.sh")], cwd=ctx.repo_root, timeout=60)
     if res.returncode != 0:
         return False, f"tools/apfs/run-tests.sh failed: {res.combined}"
+    if "119 field offsets" not in res.stdout or "stream_fetch: 9 cases, 0 failed" not in res.stdout:
+        return False, f"tools/apfs/run-tests.sh missing expected APFS test pass lines: {res.stdout}"
     low = doc.read_text(encoding="utf-8", errors="replace").lower()
     if "iphoneos16.5.sdk" not in low or "apfs" not in low:
         return False, "docs/PA3Q.md does not document SDK boundary and APFS verification"
@@ -300,6 +581,14 @@ def t3_10_f8_f9_docs_timeline_and_git_release_consistency(ctx: RunContext) -> tu
     for rel in ("docs/PA3Q.md", "TIMELINE.md"):
         if not (ctx.repo_root / rel).is_file():
             return False, f"Missing release artifact: {rel}"
+    tl_text = (ctx.repo_root / "TIMELINE.md").read_text(encoding="utf-8", errors="replace")
+    chunks = re.split(r"(?=^## UPDATED ON\s*:)", tl_text, flags=re.M)
+    entries = [c.strip() for c in chunks if re.match(r"^## UPDATED ON\s*:\s*\d{4}-\d{2}-\d{2}\b", c.strip())]
+    if not entries:
+        return False, "TIMELINE.md missing '## UPDATED ON : YYYY-MM-DD' entries"
+    over = [len(e.splitlines()) for e in entries if len(e.splitlines()) > 30]
+    if over:
+        return False, f"TIMELINE.md entry exceeds 30-line limit: {over}"
     status = git_status_porcelain(ctx.repo_root)
     if status:
         return False, f"repo has uncommitted changes: {status[:6]}"

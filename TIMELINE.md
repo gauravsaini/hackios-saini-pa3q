@@ -23,3 +23,11 @@
 1. **M4-T2 Fixes**: Reconciled `F5_T2_01`/`F5_T2_03` with guarded SM8750 `MemoryMapLib.c`/`pa3q.toml`/`pa3q.fdf`/`DeviceBuild.py` contracts (C `GetMemoryMap()` non-zero/non-overlap probe + `F5_T1_02` bool guard + shared `PA3Q_EPHEMERAL_MEMMAP_DEFINES`), and hardened `F6_T2_01..03/05` & `F7_T2_03/05` env isolation and diagnostic assertions.
 2. **Tests** (before → after): E2E `--tier 2 --verify-remote` 43/45 → 45/45; `--tier 1,2 --verify-remote` 88/90 → 90/90; `--self-check` 105/105 PASS.
 3. **Files changed**: `tests/e2e_pa3q/{test_f5_uefi_pa3qpkg.py,test_f6_packaging_safety.py,test_f7_xnu_gating.py}`, `TIMELINE.md`.
+
+## UPDATED ON : 2026-12-01
+
+### fix (2026-12-01) — M4-T3 E2E Tier 3 pairwise reconciliation & hardening
+
+1. **M4-T3 Fixes**: Reconciled `T3_04` with guarded SM8750 `pa3q.toml`/`MemoryMapLib.c`/`ConfigurationMapLib.c`/`pa3q.fdf`/`DeviceBuild.py`/`xnuloader` contracts (dynamic `/base:` parse, `#error` checks, compiled `GetMemoryMap()` non-overlap probe); replaced `T3_05` SM8250 fallbacks with synthetic `0xA0000000`/`0x300000`/`0xB0000000`, env isolation, and `xl`/`darwin-write.py` safety checks; hardened `T3_01` & `T3_06`–`T3_10`.
+2. **Tests** (before → after): E2E `--tier 3 --verify-remote` 9/10 → 10/10; `--tier 1,2,3 --verify-remote` 99/100 → 100/100; `--self-check` 105/105 PASS.
+3. **Files changed**: `tests/e2e_pa3q/test_t3_pairwise.py`, `TIMELINE.md`.
