@@ -387,6 +387,102 @@ def f6_t2_05_darwin_write_refuses_write_without_guard(ctx: RunContext) -> tuple[
     return True, f"darwin-write.py refused unguarded z3q write (rc={r1.returncode}) and pa3q write (rc={r2.returncode})"
 
 
+STUB_MULTI_ADB = """\
+#!/bin/sh
+mode="${MOCK_ADB_MODE:-multi_pa3q}"
+if [ "$1" = "devices" ] && [ "$2" = "-l" ]; then
+    echo "* daemon not running; starting now at tcp:5037"
+    echo "* daemon started successfully"
+    echo "List of devices attached"
+    case "$mode" in
+        multi_pa3q)
+            echo "emulator-5554          device product:sdk_gphone64_arm64 model:sdk_gphone64_arm64 device:emu64a transport_id:1"
+            echo "R5CY13MJ2KF-tls        device product:pa3qxxx model:SM_S938B device:pa3q transport_id:2"
+            ;;
+        multi_nopa3q)
+            echo "emulator-5554          device product:sdk_gphone64_arm64 model:sdk_gphone64_arm64 device:emu64a transport_id:1"
+            echo "other-dev-01           device product:other model:Other device:other transport_id:3"
+            ;;
+        multi_z3q)
+            echo "emulator-5554          device product:sdk_gphone64_arm64 model:sdk_gphone64_arm64 device:emu64a transport_id:1"
+            echo "Z3Q-9999               recovery usb:1-1 product:z3qxxx model:SM_G988N device:z3q transport_id:4"
+            ;;
+    esac
+    exit 0
+fi
+if [ "$1" != "-s" ]; then
+    echo "error: more than one device/emulator" >&2
+    exit 1
+fi
+serial="$2"
+shift 2
+if [ "$1" = "get-state" ]; then
+    case "$mode:$serial" in
+        multi_pa3q:R5CY13MJ2KF-tls) echo "device"; exit 0 ;;
+        multi_z3q:Z3Q-9999) echo "recovery"; exit 0 ;;
+        *) echo "error: device '$serial' not found" >&2; exit 1 ;;
+    esac
+fi
+if [ "$1" = "shell" ] && [ "$2" = "getprop" ] && [ "$3" = "ro.boot.flash.locked" ]; then
+    case "$mode:$serial" in
+        multi_pa3q:R5CY13MJ2KF-tls) echo "1"; exit 0 ;;
+        *) exit 1 ;;
+    esac
+fi
+exit 1
+"""
+
+
+def f6_t2_06_xl_multi_device_adb_serial_resolution(ctx: RunContext) -> tuple[bool, str]:
+    with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f6_xlmulti_") as ws:
+        ws.copy_rel("xl")
+        ws.copy_rel("common")
+        stub_dir = ws.path / "stub_bin"
+        stub_dir.mkdir()
+        stub_adb = stub_dir / "adb"
+        stub_adb.write_text(STUB_MULTI_ADB, encoding="utf-8")
+        stub_adb.chmod(0o755)
+        # Stub fastboot that reports no fastboot device so xl state goes to adb path
+        stub_fb = stub_dir / "fastboot"
+        stub_fb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub_fb.chmod(0o755)
+
+        base_env = os.environ.copy()
+        base_env.pop("ANDROID_SERIAL", None)
+        base_env["PATH"] = f"{stub_dir}:{base_env.get('PATH', '')}"
+
+        # 1. multi_pa3q with ANDROID_SERIAL unset -> resolves pa3q serial, returns android
+        e1 = {**base_env, "XL_DEVICE": "pa3q", "MOCK_ADB_MODE": "multi_pa3q"}
+        r1 = run_cmd(["bash", str(ws.path / "xl"), "state"], cwd=ws.path, env=e1, timeout=15)
+        if r1.returncode != 0 or r1.stdout.strip() != "android":
+            return False, f"xl state failed under multi-device pa3q (rc={r1.returncode}): {r1.combined!r}"
+
+        # 2. multi_pa3q xl enter still refuses odin AND populates ro.boot.flash.locked=1 via -s <serial>
+        r2 = run_cmd(["bash", str(ws.path / "xl"), "enter"], cwd=ws.path, env=e1, timeout=15)
+        if r2.returncode == 0 or "BOOT_VIA=odin" not in r2.combined or "ro.boot.flash.locked=1" not in r2.combined:
+            return False, f"xl enter multi-device refusal unexpected (rc={r2.returncode}): {r2.combined!r}"
+
+        # 3. multi_nopa3q with ANDROID_SERIAL unset -> returns absent cleanly
+        e3 = {**base_env, "XL_DEVICE": "pa3q", "MOCK_ADB_MODE": "multi_nopa3q"}
+        r3 = run_cmd(["bash", str(ws.path / "xl"), "state"], cwd=ws.path, env=e3, timeout=15)
+        if r3.returncode != 0 or r3.stdout.strip() != "absent":
+            return False, f"xl state should return 'absent' when no pa3q connected (rc={r3.returncode}): {r3.combined!r}"
+
+        # 4. non-pa3q device (z3q in TWRP recovery) under multi-device adb -> returns recovery
+        e4 = {**base_env, "XL_DEVICE": "z3q", "MOCK_ADB_MODE": "multi_z3q"}
+        r4 = run_cmd(["bash", str(ws.path / "xl"), "state"], cwd=ws.path, env=e4, timeout=15)
+        if r4.returncode != 0 or r4.stdout.strip() != "recovery":
+            return False, f"xl state failed for non-pa3q z3q recovery (rc={r4.returncode}): {r4.combined!r}"
+
+        # 5. ANDROID_SERIAL explicit override is respected
+        e5 = {**base_env, "XL_DEVICE": "pa3q", "MOCK_ADB_MODE": "multi_pa3q", "ANDROID_SERIAL": "R5CY13MJ2KF-tls"}
+        r5 = run_cmd(["bash", str(ws.path / "xl"), "state"], cwd=ws.path, env=e5, timeout=15)
+        if r5.returncode != 0 or r5.stdout.strip() != "android":
+            return False, f"xl state failed with explicit ANDROID_SERIAL (rc={r5.returncode}): {r5.combined!r}"
+
+    return True, "xl resolves -s <serial> under multi-device ADB for pa3q, non-pa3q, absent, and ANDROID_SERIAL"
+
+
 TESTS: list[TestCase] = [
     TestCase("F6_T1_01", 1, "F6", "mkxnuimg.py pa3q packs ANDROID! image with temp DTB/FD & PA3Q payload", f6_t1_01_mkxnuimg_pa3q_packs_valid_android_image_with_temp_inputs),
     TestCase("F6_T1_02", 1, "F6", "mkxnuimg.py pa3q refuses silent prebuilt redwood fallback", f6_t1_02_mkxnuimg_pa3q_refuses_silent_redwood_fallback),
@@ -398,4 +494,5 @@ TESTS: list[TestCase] = [
     TestCase("F6_T2_03", 2, "F6", "XL_DEVICE=pa3q ./xl state disconnected reports absent", f6_t2_03_xl_state_disconnected_reports_absent),
     TestCase("F6_T2_04", 2, "F6", "XL_DEVICE=pa3q ./xl restore-boot missing arg fails with usage", f6_t2_04_xl_restore_boot_missing_arg_fails),
     TestCase("F6_T2_05", 2, "F6", "tools/darwin-write.py refuses writes without DARWIN_WRITE=yes or on pa3q", f6_t2_05_darwin_write_refuses_write_without_guard),
+    TestCase("F6_T2_06", 2, "F6", "xl resolves -s <serial> under multi-device ADB without bare adb failures", f6_t2_06_xl_multi_device_adb_serial_resolution),
 ]

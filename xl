@@ -165,6 +165,46 @@ require_loader_file() {
 	[ -f "$L" ] || { echo "xl: loader $L not found (build xnuloader for ${XL_DEVICE:-redwood})" >&2; return 1; }
 }
 
+resolve_adb_serial() {
+	if [ -n "${ANDROID_SERIAL:-}" ]; then
+		printf '%s\n' "$ANDROID_SERIAL"
+		return 0
+	fi
+	local adb_bin lines count target match_lines match_count
+	adb_bin=$(command -v adb 2>/dev/null || true)
+	[ -n "$adb_bin" ] || return 1
+	lines=$("$adb_bin" devices -l 2>/dev/null | awk '$1 != "*" && ($2 == "device" || $2 == "recovery") {print}')
+	count=$(printf '%s\n' "$lines" | awk 'NF{c++} END{print c+0}')
+	if [ "$count" -eq 0 ]; then
+		return 1
+	elif [ "$count" -eq 1 ]; then
+		printf '%s\n' "$lines" | awk 'NF{print $1; exit}'
+		return 0
+	fi
+	target=${DEVICE_NAME:-${XL_DEVICE:-redwood}}
+	match_lines=$(printf '%s\n' "$lines" | awk -v dev="$target" '
+		{
+			for (i = 3; i <= NF; i++) {
+				if ($i == ("device:" dev) || (dev == "pa3q" && $i == "model:SM_S938B")) {
+					print
+					next
+				}
+			}
+		}')
+	match_count=$(printf '%s\n' "$match_lines" | awk 'NF{c++} END{print c+0}')
+	if [ "$match_count" -eq 1 ]; then
+		printf '%s\n' "$match_lines" | awk 'NF{print $1; exit}'
+		return 0
+	fi
+	return 1
+}
+
+adb_cmd() {
+	local serial
+	serial=$(resolve_adb_serial) || return 1
+	adb -s "$serial" "$@"
+}
+
 # one fastboot at a time (a run in one terminal, "xl screenshot" in another): each takes the lock for itself
 fb() {
 	if [ "$HAVE_FLOCK" = 1 ]; then
@@ -185,7 +225,7 @@ state() {
 	if is_loader; then echo loader
 	elif in_fastboot; then echo fastboot
 	else
-		case "$(adb get-state 2>/dev/null)" in
+		case "$(adb_cmd get-state 2>/dev/null)" in
 		device) echo android ;;
 		recovery) echo recovery ;;
 		*) echo absent ;;
@@ -213,7 +253,7 @@ flash_boot() {
 	[ "$(state)" = recovery ] || { echo "xl: the phone is not in TWRP (state: $(state))"; return 1; }
 	[ "$(head -c 8 "$img" 2>/dev/null)" = "ANDROID!" ] || { echo "xl: $img is not an Android boot image"; return 1; }
 	size=$(file_size "$img")
-	psize=$(adb shell blockdev --getsize64 "$part" | tr -d '\r')
+	psize=$(adb_cmd shell blockdev --getsize64 "$part" | tr -d '\r')
 	[ -n "$psize" ] && [ "$size" -le "$psize" ] || { echo "xl: $img ($size bytes) does not fit $part (${psize:-?})"; return 1; }
 	if [ "$XL_YES" != 1 ]; then
 		echo "xl: about to write $img ($size bytes) to the phone's ${BOOT_PARTITION:-boot} partition."
@@ -222,10 +262,10 @@ flash_boot() {
 		[ "$answer" = yes ] || { echo "xl: nothing written"; return 1; }
 	fi
 	want=$(sha256_file "$img")
-	adb push "$img" /tmp/xl-boot.img >/dev/null || return 1
-	adb shell "dd if=/tmp/xl-boot.img of=$part bs=4096 conv=fsync 2>/dev/null && sync" || { echo "xl: dd failed"; return 1; }
-	got=$(adb shell "head -c $size $part | sha256sum" | cut -d' ' -f1)
-	adb shell rm -f /tmp/xl-boot.img
+	adb_cmd push "$img" /tmp/xl-boot.img >/dev/null || return 1
+	adb_cmd shell "dd if=/tmp/xl-boot.img of=$part bs=4096 conv=fsync 2>/dev/null && sync" || { echo "xl: dd failed"; return 1; }
+	got=$(adb_cmd shell "head -c $size $part | sha256sum" | cut -d' ' -f1)
+	adb_cmd shell rm -f /tmp/xl-boot.img
 	[ "$got" = "$want" ] || { echo "xl: read back $got, wrote $want -- the boot partition is not what was meant"; return 1; }
 	echo "xl: ${BOOT_PARTITION:-boot} partition written and read back ($want)"
 }
@@ -234,7 +274,7 @@ flash_boot() {
 enter_twrp() {
 	case "$(state)" in
 	loader) return 0 ;;
-	android) adb reboot recovery; wait_for recovery 120 || { echo "xl: phone did not reach TWRP"; return 1; } ;;
+	android) adb_cmd reboot recovery; wait_for recovery 120 || { echo "xl: phone did not reach TWRP"; return 1; } ;;
 	recovery) ;;
 	*) echo "xl: phone not reachable (state: $(state)); start it into TWRP"; return 1 ;;
 	esac
@@ -242,7 +282,7 @@ enter_twrp() {
 	xnuloader/mkpayload.py -o usb-payload.bin "loader.efi=$L" --usb >/dev/null &&
 		./mkxnuimg.py --device "${XL_DEVICE:-redwood}" -p usb-payload.bin -o xnu-usb.img >/dev/null || { echo "xl: image build failed"; return 1; }
 	flash_boot xnu-usb.img || return 1
-	adb reboot
+	adb_cmd reboot
 	wait_for loader 90 && return 0
 	echo "xl: loader did not come up on USB (state: $(state))"; return 1
 }
@@ -251,8 +291,8 @@ enter() {
 	[ "$(state)" = loader ] && return 0
 	if is_odin_device; then
 		local locked=""
-		if [ "$(adb get-state 2>/dev/null)" = device ]; then
-			locked=$(adb shell getprop ro.boot.flash.locked 2>/dev/null | tr -d '\r')
+		if [ "$(adb_cmd get-state 2>/dev/null)" = device ]; then
+			locked=$(adb_cmd shell getprop ro.boot.flash.locked 2>/dev/null | tr -d '\r')
 		fi
 		echo "xl: refusing 'enter' for ${XL_DEVICE:-device} (BOOT_VIA=$BOOT_VIA, A/B slot ${BOOT_PARTITION:-boot_a}): Odin/Download mode has no fastboot boot${locked:+ (ro.boot.flash.locked=$locked)}" >&2
 		return 1
@@ -260,7 +300,7 @@ enter() {
 	[ "$BOOT_VIA" = twrp ] && { enter_twrp; return; }
 	case "$(state)" in
 	loader) return 0 ;;
-	android) adb reboot bootloader; wait_for fastboot 60 || { echo "xl: phone did not reach fastboot"; return 1; } ;;
+	android) adb_cmd reboot bootloader; wait_for fastboot 60 || { echo "xl: phone did not reach fastboot"; return 1; } ;;
 	fastboot) ;;
 	absent) echo "xl: waiting for the phone (Android or fastboot)..."
 		local i; for ((i = 0; i < 180; i += 3)); do [ "$(state)" != absent ] && break; sleep 3; done
@@ -547,14 +587,14 @@ logdump)
 	[ "$(state)" = recovery ] || { echo "xl: the phone is not in TWRP (state: $(state))"; exit 1; }
 	# read only: what the loader wrote to the log partition before the phone stopped answering
 	f=${2:-logs/$(date +%H%M%S)-logdump.txt}
-	adb shell "dd if=/dev/block/by-name/logdump bs=4096 count=512 2>/dev/null" | tr -d '\0' > "$f" && cat "$f" ;;
+	adb_cmd shell "dd if=/dev/block/by-name/logdump bs=4096 count=512 2>/dev/null" | tr -d '\0' > "$f" && cat "$f" ;;
 autoboot-image) autoboot_image ;;
 install-autoboot)
 	if is_odin_device; then
 		echo "xl: refusing install-autoboot for ${XL_DEVICE:-device} (BOOT_VIA=$BOOT_VIA, A/B slot ${BOOT_PARTITION:-boot_a}): Odin/Download mode required" >&2
 		exit 1
 	fi
-	autoboot_image && flash_boot "out/${XL_DEVICE:-redwood}-autoboot.img" && adb reboot &&
+	autoboot_image && flash_boot "out/${XL_DEVICE:-redwood}-autoboot.img" && adb_cmd reboot &&
 	echo "xl: restarting into the loader: it starts the kernel in two seconds (a volume key: USB commands)" ;;
 restore-boot)
 	[ -n "${2:-}" ] || { echo "usage: xl restore-boot <Android's boot image>" >&2; exit 1; }
@@ -562,7 +602,7 @@ restore-boot)
 		echo "xl: refusing restore-boot for ${XL_DEVICE:-device} (BOOT_VIA=$BOOT_VIA, A/B slot ${BOOT_PARTITION:-boot_a}): Odin/Download mode required" >&2
 		exit 1
 	fi
-	flash_boot "$2" && adb reboot && echo "xl: restarting into Android" ;;
+	flash_boot "$2" && adb_cmd reboot && echo "xl: restarting into Android" ;;
 reload) [ "$(state)" = loader ] && { fb reboot >/dev/null; wait_for android 120; }; enter && echo "xl: loader is up" ;;
 state) state ;;
 *) awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "$0" ;;

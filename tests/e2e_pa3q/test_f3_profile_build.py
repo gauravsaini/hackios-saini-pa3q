@@ -287,6 +287,88 @@ def f3_t2_05_pa3q_conf_no_z3q_or_sda38_assignments(ctx: RunContext) -> tuple[boo
     return True, "pa3q.conf active assignments contain zero z3q/SM8250/sda38/3200 leakage"
 
 
+def f3_t2_06_setup_sh_invalid_lld_link_and_no_pager(ctx: RunContext) -> tuple[bool, str]:
+    import pty
+    import select
+    import subprocess
+
+    with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f3_setup_") as ws:
+        ws.copy_rel("common")
+        (ws.path / "userland").mkdir(parents=True, exist_ok=True)
+        (ws.path / "userland/build.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        # Initialize minimal git repo so setup.sh skips network userland clone and runs git log -1
+        for gcmd in (
+            ["git", "init"],
+            ["git", "config", "user.name", "E2E Test"],
+            ["git", "config", "user.email", "e2e@example.invalid"],
+            ["git", "add", "common", "userland/build.sh"],
+            ["git", "commit", "-m", "init"],
+        ):
+            gr = run_cmd(gcmd, cwd=ws.path, timeout=15)
+            if gr.returncode != 0:
+                return False, f"git setup in IsolatedWorkspace failed: {gr.combined}"
+
+        # 1. find_lld_link must fail fast when LLD_LINK is explicitly non-executable
+        lib_res = run_cmd(
+            ["bash", "-c", f'. "{ws.path}/common/lib.sh" && LLD_LINK=/nonexistent/lld-link find_lld_link'],
+            cwd=ws.path,
+            timeout=10,
+        )
+        if lib_res.returncode == 0 or "/opt/homebrew" in lib_res.stdout:
+            return False, f"find_lld_link fell back on invalid LLD_LINK (rc={lib_res.returncode}): {lib_res.combined}"
+
+        setup_bad_env = os.environ.copy()
+        setup_bad_env["LLD_LINK"] = "/nonexistent/lld-link"
+        r_bad = run_cmd(["bash", str(ws.path / "common/setup.sh")], cwd=ws.path, env=setup_bad_env, timeout=20)
+        if r_bad.returncode != 0:
+            return False, f"common/setup.sh exited non-zero on invalid LLD_LINK (rc={r_bad.returncode}): {r_bad.combined}"
+        if not re.search(r"^\s*lld-link\s+missing\b", r_bad.stdout, re.M):
+            return False, f"common/setup.sh silently fell back instead of reporting lld-link missing:\n{r_bad.stdout}"
+
+        # 2. Running common/setup.sh in a PTY under stripped env without TERM must not invoke git pager
+        master_fd, slave_fd = pty.openpty()
+        pty_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(ws.path),
+            "GIT_PAGER": "sh -c 'echo PAGER_INVOKED; exit 99'",
+        }
+        proc = subprocess.Popen(
+            ["/bin/bash", str(ws.path / "common/setup.sh")],
+            cwd=str(ws.path),
+            env=pty_env,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        chunks: list[bytes] = []
+        try:
+            while True:
+                rlist, _, _ = select.select([master_fd], [], [], 10.0)
+                if not rlist:
+                    proc.kill()
+                    return False, "common/setup.sh hung in PTY (likely spawned pager)"
+                try:
+                    data = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+            rc = proc.wait(timeout=10)
+        finally:
+            os.close(master_fd)
+        pty_out = b"".join(chunks).decode("utf-8", errors="replace")
+        if rc != 0 or "PAGER_INVOKED" in pty_out:
+            return False, f"common/setup.sh invoked git pager or failed in PTY (rc={rc}): {pty_out}"
+        if "setup: hackios-xnu-kernel" not in pty_out:
+            return False, f"common/setup.sh PTY output missing kernel commit line: {pty_out}"
+
+    return True, "common/lib.sh & common/setup.sh fail fast on invalid LLD_LINK and use git --no-pager under stripped PTY env"
+
+
 TESTS: list[TestCase] = [
     TestCase("F3_T1_01", 1, "F3", "load_device pa3q exports contract variables", f3_t1_01_pa3q_conf_loads_and_matches_contract),
     TestCase("F3_T1_02", 1, "F3", "pa3q.platform.c passes clang syntax check", f3_t1_02_pa3q_platform_c_syntax_valid),
@@ -299,4 +381,5 @@ TESTS: list[TestCase] = [
     TestCase("F3_T2_03", 2, "F3", "build.sh z3q preserves missing clang/lld-link guard", f3_t2_03_build_z3q_preserves_loader_guard),
     TestCase("F3_T2_04", 2, "F3", "new-device.sh rejects invalid codename & existing pa3q", f3_t2_04_new_device_rejects_invalid_and_existing_pa3q),
     TestCase("F3_T2_05", 2, "F3", "pa3q.conf active values free of z3q/SM8250/sda38", f3_t2_05_pa3q_conf_no_z3q_or_sda38_assignments),
+    TestCase("F3_T2_06", 2, "F3", "common/setup.sh rejects invalid LLD_LINK & avoids pager in stripped PTY", f3_t2_06_setup_sh_invalid_lld_link_and_no_pager),
 ]

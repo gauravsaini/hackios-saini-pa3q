@@ -55,8 +55,8 @@ else
 	cp common/userland.exclude .userland.git/info/exclude
 	"${UG[@]}" pull --ff-only || echo "setup: could not fast-forward the userland checkout (local changes?)"
 fi
-[ -d .userland.git ] && "${UG[@]}" log -1 --format='setup: hackios-xnu-userland at %h (%cs) %s'
-git log -1 --format='setup: hackios-xnu-kernel   at %h (%cs) %s'
+[ -d .userland.git ] && "${UG[@]}" --no-pager log -1 --format='setup: hackios-xnu-userland at %h (%cs) %s'
+git --no-pager log -1 --format='setup: hackios-xnu-kernel   at %h (%cs) %s'
 
 # host check: what is missing only matters for the step that needs it
 need() { # need <command> <what for>

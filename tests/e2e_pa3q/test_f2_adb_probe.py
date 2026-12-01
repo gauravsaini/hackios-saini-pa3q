@@ -339,6 +339,65 @@ def f2_t2_05_cleanup_after_failed_device_probe(ctx: RunContext) -> tuple[bool, s
     return True, f"failed probe exited {rc} and cleaned /data/local/tmp completely"
 
 
+def f2_t2_06_android_build_sh_cli_flags_and_ld_lld_override(ctx: RunContext) -> tuple[bool, str]:
+    build_sh = ctx.repo_root / "tools/android/build.sh"
+    if not build_sh.is_file():
+        return False, f"Missing artifact: {build_sh}"
+
+    with IsolatedWorkspace(ctx.repo_root, prefix="e2e_f2_bldflags_") as ws:
+        ws.copy_rel("tools/android")
+        default_out = ws.path / "tools/android/f2fs-resize"
+        default_out.unlink(missing_ok=True)
+        sh_path = ws.path / "tools/android/build.sh"
+
+        # 1. Explicit invalid LD_LLD must fail immediately instead of falling back to Homebrew
+        bad_env = os.environ.copy()
+        bad_env["LD_LLD"] = "/nonexistent/ld.lld"
+        r_bad_lld = run_cmd(["bash", str(sh_path)], cwd=ws.path, env=bad_env, timeout=20)
+        if r_bad_lld.returncode == 0 or default_out.exists():
+            return False, (
+                f"tools/android/build.sh silently fell back on invalid LD_LLD "
+                f"(rc={r_bad_lld.returncode}, out_exists={default_out.exists()}): {r_bad_lld.combined}"
+            )
+        if "ld_lld" not in r_bad_lld.combined.lower():
+            return False, f"invalid LD_LLD failure lacked clear LD_LLD diagnostic: {r_bad_lld.combined}"
+
+        # 2. Unknown CLI flags must fail immediately
+        clean_env = os.environ.copy()
+        clean_env.pop("LD_LLD", None)
+        clean_env.pop("OUT", None)
+        r_unk = run_cmd(["bash", str(sh_path), "--unknown-flag"], cwd=ws.path, env=clean_env, timeout=15)
+        if r_unk.returncode == 0 or default_out.exists():
+            return False, f"tools/android/build.sh accepted unknown flag (rc={r_unk.returncode}): {r_unk.combined}"
+
+        # 3. OUT=<path> creates parent directory and writes static ARM64 ELF without touching default path
+        out_env_path = ws.path / "custom_out/nested/f2fs-out-env"
+        out_env = {**clean_env, "OUT": "custom_out/nested/f2fs-out-env"}
+        r_out = run_cmd(["bash", str(sh_path)], cwd=ws.path, env=out_env, timeout=20)
+        if r_out.returncode != 0 or not out_env_path.is_file() or default_out.exists():
+            return False, (
+                f"tools/android/build.sh OUT=... failed (rc={r_out.returncode}, "
+                f"out_exists={out_env_path.is_file()}, default_exists={default_out.exists()}): {r_out.combined}"
+            )
+        ok_e1, msg_e1 = verify_aarch64_elf(out_env_path, expect_static=True)
+        if not ok_e1:
+            return False, f"OUT= output invalid ELF: {msg_e1}"
+
+        # 4. -o <path> writes static ARM64 ELF to requested path
+        dash_o_path = ws.path / "dash_o_dir/f2fs-dash-o"
+        r_dash_o = run_cmd(["bash", str(sh_path), "-o", str(dash_o_path)], cwd=ws.path, env=clean_env, timeout=20)
+        if r_dash_o.returncode != 0 or not dash_o_path.is_file() or default_out.exists():
+            return False, (
+                f"tools/android/build.sh -o failed (rc={r_dash_o.returncode}, "
+                f"out_exists={dash_o_path.is_file()}, default_exists={default_out.exists()}): {r_dash_o.combined}"
+            )
+        ok_e2, msg_e2 = verify_aarch64_elf(dash_o_path, expect_static=True)
+        if not ok_e2:
+            return False, f"-o output invalid ELF: {msg_e2}"
+
+    return True, "tools/android/build.sh fails fast on invalid LD_LLD & unknown flags, and honors OUT= and -o"
+
+
 TESTS: list[TestCase] = [
     TestCase("F2_T1_01", 1, "F2", "M1 /data/local/tmp probe runs under u:r:shell:s0", f2_t1_01_m1_probe_runs_under_shell_context),
     TestCase("F2_T1_02", 1, "F2", "probe verifies 6+2 Oryon CPUs and MIDRs on device", f2_t1_02_probe_verifies_8_oryon_cpus),
@@ -351,4 +410,5 @@ TESTS: list[TestCase] = [
     TestCase("F2_T2_03", 2, "F2", "nonexistent remote probe binary exits non-zero", f2_t2_03_missing_remote_probe_binary_fails_127),
     TestCase("F2_T2_04", 2, "F2", "freestanding static AArch64 Android ELF binary builds cleanly", f2_t2_04_freestanding_arm64_android_binary_builds),
     TestCase("F2_T2_05", 2, "F2", "cleanup verified after failed device probe", f2_t2_05_cleanup_after_failed_device_probe),
+    TestCase("F2_T2_06", 2, "F2", "tools/android/build.sh rejects invalid LD_LLD/flags and supports OUT/-o", f2_t2_06_android_build_sh_cli_flags_and_ld_lld_override),
 ]

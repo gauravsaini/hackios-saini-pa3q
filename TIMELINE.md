@@ -64,3 +64,11 @@
 2. **Tier 1–4 Hardening & Tier 5**: Hardened `F1`–`F7`, `T3_04` (full `[base, base+size)` interval overlap + isolated `PlatformPreBuild`), `T4_02` (6 individual `PlatformPreBuild` checks), stale `loader.{efi,obj}`/env pops, and XNU `ufs_write`/`ufs_native`/`panelInit`/`redwood.patch` checks; added `test_t5_adversarial.py` (`T5_01..T5_10`).
 3. **Tests** (before → after): E2E 108/108 (T1–T4) → 118/118 (T1–T5, `failed=0, errors=0, skipped=0`); `--self-check` 118 PASS.
 4. **Files changed**: `mkxnuimg.py`, `tools/darwin-write.py`, `tests/e2e_pa3q/*`, `docs/PA3Q.md`, `TIMELINE.md`.
+
+## UPDATED ON : 2026-12-01
+
+### fix (2026-12-01) — M5 Iter 2 `xl` multi-device `-s`, fail-fast `LD_LLD`/`LLD_LINK`, `-o`/`OUT` & `--no-pager`
+
+1. **M5 Iter 2 Fixes**: Added `resolve_adb_serial`/`adb_cmd` to `xl` so all `adb` calls pass `-s <serial>` (respecting `ANDROID_SERIAL`, matching `pa3q`/`SM_S938B` or target `DEVICE` when multiple ADB devices are attached, returning `absent` when unmatched); made `LD_LLD`/`LLD_LINK` invalid overrides fail fast in `tools/android/build.sh` and `common/lib.sh`; added `-o`/`OUT` + unknown-flag rejection to `tools/android/build.sh`; switched `common/setup.sh` `git log -1` to `git --no-pager log -1`; added `F2_T2_06`, `F3_T2_06`, `F6_T2_06` E2E tests.
+2. **Tests** (before → after): `xl state` multi-device `absent` → `android` (`absent` when unmatched); E2E `--self-check` 118 → 121 PASS; `--verify-remote` 121/121 PASS (`tools/apfs/run-tests.sh`, `tools/android/build.sh`, `common/setup.sh`, `pa3q-inspect.sh` PASS, 0 logcat crashes).
+3. **Files changed**: `xl`, `tools/android/build.sh`, `common/{lib.sh,setup.sh}`, `tests/e2e_pa3q/{test_f2_adb_probe.py,test_f3_profile_build.py,test_f6_packaging_safety.py}`, `docs/PA3Q.md`, `TIMELINE.md`.

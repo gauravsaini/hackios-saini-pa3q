@@ -15,12 +15,16 @@ host_nproc() {
 
 find_lld_link() {
 	local p dir
-	if [ -n "${LLD_LINK:-}" ] && [ -x "$LLD_LINK" ]; then
-		dir=$(dirname "$LLD_LINK")
-		case ":$PATH:" in *":$dir:"*) ;; *) PATH="$dir:$PATH" ;; esac
-		export PATH LLD_LINK
-		echo "$LLD_LINK"
-		return 0
+	if [ -n "${LLD_LINK:-}" ]; then
+		if [ -x "$LLD_LINK" ] && [ ! -d "$LLD_LINK" ]; then
+			dir=$(dirname "$LLD_LINK")
+			case ":$PATH:" in *":$dir:"*) ;; *) PATH="$dir:$PATH" ;; esac
+			export PATH LLD_LINK
+			echo "$LLD_LINK"
+			return 0
+		fi
+		echo "${0##*/}: explicit LLD_LINK='$LLD_LINK' is not executable" >&2
+		return 1
 	fi
 	if command -v lld-link >/dev/null 2>&1; then
 		p=$(command -v lld-link)
