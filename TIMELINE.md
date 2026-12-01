@@ -72,3 +72,12 @@
 1. **M5 Iter 2 Fixes**: Added `resolve_adb_serial`/`adb_cmd` to `xl` so all `adb` calls pass `-s <serial>` (respecting `ANDROID_SERIAL`, matching `pa3q`/`SM_S938B` or target `DEVICE` when multiple ADB devices are attached, returning `absent` when unmatched); made `LD_LLD`/`LLD_LINK` invalid overrides fail fast in `tools/android/build.sh` and `common/lib.sh`; added `-o`/`OUT` + unknown-flag rejection to `tools/android/build.sh`; switched `common/setup.sh` `git log -1` to `git --no-pager log -1`; added `F2_T2_06`, `F3_T2_06`, `F6_T2_06` E2E tests.
 2. **Tests** (before → after): `xl state` multi-device `absent` → `android` (`absent` when unmatched); E2E `--self-check` 118 → 121 PASS; `--verify-remote` 121/121 PASS (`tools/apfs/run-tests.sh`, `tools/android/build.sh`, `common/setup.sh`, `pa3q-inspect.sh` PASS, 0 logcat crashes).
 3. **Files changed**: `xl`, `tools/android/build.sh`, `common/{lib.sh,setup.sh}`, `tests/e2e_pa3q/{test_f2_adb_probe.py,test_f3_profile_build.py,test_f6_packaging_safety.py}`, `docs/PA3Q.md`, `TIMELINE.md`.
+
+## UPDATED ON : 2026-12-01
+
+### fix (2026-12-01) — M4-T5 Iter 2 `xnuloader`/`mkxnuimg.py` & Tier-5 adversarial hardening
+
+1. **Remediation Fixes**: Synced `main` with `origin/main` (`af7f0fa8`); updated `xnuloader/build.sh` to fail fast on non-executable `LLD_LINK`; hardened `mkxnuimg.py` to reject `FD_BASE`/`FD_SIZE`/`PAYLOAD_BASE <= 0` and empty `--device ""`.
+2. **Tier-5 Hardening**: Strengthened `T5_02` (both `run_kernel()` `gic_dist==0` `return 0;` blocks) & `T5_05` (`"needs a loader built for it"`, absent `loader.efi`, invalid `LLD_LINK`); added `T5_11` (`mkxnuimg.py` `<=0` & `--device ""`), `T5_12` (`xl` multi-device `adb -s`), `T5_13` (`LD_LLD`/`LLD_LINK` fail-fast & `-o` isolation).
+3. **Tests** (before → after): E2E `--self-check` 121 → 124 PASS; `--verify-remote` 115/118 (at `fc7ca826`) → 124/124 PASS (`failed=0, errors=0, skipped=0`, `repo_polluted=False`).
+4. **Files changed**: `xnuloader/build.sh`, `mkxnuimg.py`, `tests/e2e_pa3q/test_t5_adversarial.py`, `docs/PA3Q.md`, `TIMELINE.md`.

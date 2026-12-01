@@ -7,9 +7,13 @@ CLANG=${CLANG:-$(command -v clang || true)}
 [ -n "$CLANG" ] || { echo "xnuloader/build.sh: clang not found" >&2; exit 1; }
 
 find_lld_link() {
-	if [ -n "${LLD_LINK:-}" ] && [ -x "$LLD_LINK" ]; then
-		echo "$LLD_LINK"
-		return 0
+	if [ -n "${LLD_LINK:-}" ]; then
+		if [ -x "$LLD_LINK" ] && [ ! -d "$LLD_LINK" ]; then
+			echo "$LLD_LINK"
+			return 0
+		fi
+		echo "xnuloader/build.sh: explicit LLD_LINK='$LLD_LINK' is not executable" >&2
+		return 2
 	fi
 	if command -v lld-link >/dev/null 2>&1; then
 		command -v lld-link
@@ -33,8 +37,11 @@ find_lld_link() {
 	return 1
 }
 
-LLD_LINK=$(find_lld_link || true)
-if [ -z "$LLD_LINK" ]; then
+lld_rc=0
+LLD_LINK=$(find_lld_link) || lld_rc=$?
+if [ "$lld_rc" -eq 2 ]; then
+	exit 1
+elif [ "$lld_rc" -ne 0 ] || [ -z "$LLD_LINK" ]; then
 	echo "xnuloader/build.sh: lld-link not found (on macOS: brew install lld@21; on Linux: install lld)" >&2
 	exit 1
 fi

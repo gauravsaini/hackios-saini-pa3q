@@ -35,6 +35,9 @@ ap.add_argument('-o', '--output', default=None)
 ap.add_argument('--mode', default='RELEASE')
 args = ap.parse_args()
 
+if args.device is not None and not args.device.strip():
+    sys.exit("mkxnuimg.py: error: --device must not be empty")
+
 env_device = os.environ.get('DEVICE', '').strip()
 env_xl_device = os.environ.get('XL_DEVICE', '').strip()
 device = (args.device if args.device is not None else (env_device or env_xl_device)).strip()
@@ -65,10 +68,14 @@ def resolve_addr(name):
     raw = os.environ.get(name, '').strip()
     if raw:
         try:
-            return int(raw, 0)
+            val = int(raw, 0)
         except ValueError:
             errors.append(f"{name}={raw!r} is not a valid integer address")
             return None
+        if val <= 0:
+            errors.append(f"{name}={raw!r} ({val:#x}) must be > 0")
+            return None
+        return val
     if is_redwood_implicit and not present:
         return REDWOOD_DEFAULTS[name]
     errors.append(f"{name} is unset/empty (verified SM8750/device address required; refusing redwood fallback)")

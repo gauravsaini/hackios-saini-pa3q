@@ -17,9 +17,10 @@ from harness import (
     c_compile_and_run,
     c_syntax_check,
     run_cmd,
+    verify_aarch64_elf,
 )
-from test_f6_packaging_safety import _prepare_mkxnuimg_ws
-from test_f7_xnu_gating import _extract_c_function
+from test_f6_packaging_safety import STUB_MULTI_ADB, _prepare_mkxnuimg_ws
+from test_f7_xnu_gating import _extract_c_function, _strip_c_comments
 
 
 def t5_01_mkxnuimg_symmetric_device_uefi_target_conflict(ctx: RunContext) -> tuple[bool, str]:
@@ -110,6 +111,25 @@ def _extract_c_fn_any_ret(src_text: str, func_name: str) -> str | None:
     return None
 
 
+def _extract_if_block(src_text: str, cond_regex: str) -> str | None:
+    """Extract a complete `if (...) { ... }` block by matching braces."""
+    pat = re.compile(cond_regex, re.S)
+    m = pat.search(src_text)
+    if not m:
+        return None
+    brace_idx = m.end() - 1
+    depth = 0
+    for i in range(brace_idx, len(src_text)):
+        ch = src_text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return src_text[m.start() : i + 1]
+    return None
+
+
 def t5_02_xnuloader_pa3q_preprocessor_and_c_guards(ctx: RunContext) -> tuple[bool, str]:
     """Verify xnuloader/loader.c PA3Q preprocessor macros and compiled C refusal guards."""
     loader_c_path = ctx.repo_root / "xnuloader/loader.c"
@@ -145,31 +165,50 @@ def t5_02_xnuloader_pa3q_preprocessor_and_c_guards(ctx: RunContext) -> tuple[boo
     m_block_defs = re.search(r"(#define BLOCK_MAGIC.*?#define BLOCK_DARWIN_TYPE[^\n]*)", loader_c, re.S)
     m_part_struct = re.search(r"(struct loader_block_part\s*\{.*?\};)", loader_c, re.S)
     m_pi_struct = re.search(r"(struct payload_info\s*\{.*?\};)", loader_c, re.S)
-    m_gic_guard = re.search(
-        r"(if\s*\(\s*PLAT->io_base\s*==\s*0\s*\|\|.*?PLAT->gic_dist\s*==\s*0.*?\)\s*\{)",
-        loader_c,
-        re.S,
+    fn_run_kernel = _extract_c_fn_any_ret(loader_c, "run_kernel")
+    gic_guard_early = (
+        _extract_if_block(fn_run_kernel, r"if\s*\(\s*PLAT->io_base\s*==\s*0\s*\|\|[^;{}]*?PLAT->gic_dist\s*==\s*0[^;{}]*?\)\s*\{")
+        if fn_run_kernel
+        else None
+    )
+    gic_guard_dt = (
+        _extract_if_block(fn_run_kernel, r"if\s*\(\s*plat->io_base\s*==\s*0\s*\|\|[^;{}]*?plat->gic_dist\s*==\s*0[^;{}]*?\)\s*\{")
+        if fn_run_kernel
+        else None
     )
     fn_log_name = _extract_c_fn_any_ret(loader_c, "log_partition_name")
     fn_find_log = _extract_c_fn_any_ret(loader_c, "find_log_partition")
     fn_parse = _extract_c_function(loader_c, "parse_payload")
     fn_darwin = _extract_c_function(loader_c, "block_is_darwin")
-    if not all([m_hdr, m_plat_def, m_pa3q_def, m_block_defs, m_part_struct, m_pi_struct, m_gic_guard,
+    if not all([m_hdr, m_plat_def, m_pa3q_def, m_block_defs, m_part_struct, m_pi_struct,
+                fn_run_kernel, gic_guard_early, gic_guard_dt,
                 fn_log_name, fn_find_log, fn_parse, fn_darwin]):
         missing_parts = [
             name for name, val in (
                 ("m_hdr", m_hdr), ("m_plat_def", m_plat_def),
                 ("m_pa3q_def", m_pa3q_def), ("m_block_defs", m_block_defs), ("m_part_struct", m_part_struct),
-                ("m_pi_struct", m_pi_struct), ("m_gic_guard", m_gic_guard), ("fn_log_name", fn_log_name),
-                ("fn_find_log", fn_find_log), ("fn_parse", fn_parse), ("fn_darwin", fn_darwin),
+                ("m_pi_struct", m_pi_struct), ("fn_run_kernel", fn_run_kernel),
+                ("gic_guard_early", gic_guard_early), ("gic_guard_dt", gic_guard_dt),
+                ("fn_log_name", fn_log_name), ("fn_find_log", fn_find_log),
+                ("fn_parse", fn_parse), ("fn_darwin", fn_darwin),
             ) if not val
         ]
         return False, f"failed to extract guard functions/structs from xnuloader/loader.c: {missing_parts}"
 
-    idx_guard = loader_c.find(m_gic_guard.group(0))
-    idx_sub = loader_c.find("plat->gic_dist - plat->io_base")
-    if idx_guard < 0 or idx_sub < 0 or idx_guard >= idx_sub:
-        return False, "run_kernel() gic_dist == 0 guard does not precede gic_dist - io_base"
+    assert fn_run_kernel is not None and gic_guard_early is not None and gic_guard_dt is not None
+    if not re.search(r"\breturn\s+0\s*;", _strip_c_comments(gic_guard_early)):
+        return False, f"run_kernel() early PLAT->gic_dist==0 guard lacks 'return 0;': {gic_guard_early}"
+    if not re.search(r"\breturn\s+0\s*;", _strip_c_comments(gic_guard_dt)):
+        return False, f"run_kernel() DT plat->gic_dist==0 guard lacks 'return 0;': {gic_guard_dt}"
+
+    idx_early = fn_run_kernel.find(gic_guard_early)
+    idx_choose = fn_run_kernel.find("choose_window(&pi)")
+    idx_dt = fn_run_kernel.find(gic_guard_dt)
+    idx_sub = fn_run_kernel.find("plat->gic_dist - plat->io_base")
+    if idx_early < 0 or idx_choose < 0 or idx_early >= idx_choose:
+        return False, "run_kernel() early PLAT->gic_dist == 0 guard does not precede choose_window(&pi)"
+    if idx_dt < 0 or idx_sub < 0 or idx_dt >= idx_sub:
+        return False, "run_kernel() DT plat->gic_dist == 0 guard does not precede plat->gic_dist - plat->io_base"
 
     c_code = f"""\
 #include <stdio.h>
@@ -211,6 +250,16 @@ static const struct platform *PLAT = &platform_pa3q;
 {fn_parse}
 {fn_darwin}
 
+static int check_run_kernel_early_gic_guard(void) {{
+{gic_guard_early}
+  return 1;
+}}
+
+static int check_run_kernel_dt_gic_guard(const struct platform *plat) {{
+{gic_guard_dt}
+  return 1;
+}}
+
 int main(void) {{
   /* 1. find_log_partition() returns NULL without calling BS->locate_handle_buffer */
   if (find_log_partition() != NULL || g_locate_called != 0) {{
@@ -239,14 +288,14 @@ int main(void) {{
     fprintf(stderr, "block_is_darwin failed pa3q refusal: msg=%s\\n", g_last_msg);
     return 3;
   }}
-  /* 4. run_kernel() gic_dist == 0 guard condition triggers for platform_pa3q */
-  int gic_refused = 0;
-  {m_gic_guard.group(0)}
-    gic_refused = 1;
-  }}
-  if (!gic_refused) {{
-    fprintf(stderr, "run_kernel gic_dist==0 guard did not trigger for platform_pa3q\\n");
+  /* 4. Both run_kernel() gic_dist == 0 guard blocks actually execute return 0 for platform_pa3q */
+  if (check_run_kernel_early_gic_guard() != 0) {{
+    fprintf(stderr, "run_kernel early PLAT->gic_dist==0 guard did not return 0 for platform_pa3q\\n");
     return 4;
+  }}
+  if (check_run_kernel_dt_gic_guard(PLAT) != 0) {{
+    fprintf(stderr, "run_kernel DT plat->gic_dist==0 guard did not return 0 for platform_pa3q\\n");
+    return 5;
   }}
   return 0;
 }}
@@ -261,7 +310,7 @@ int main(void) {{
         )
         if comp.returncode != 0 or not ok or run_res is None:
             return False, f"xnuloader C guard harness failed: comp={comp.combined} run={run_res.combined if run_res else 'no run'}"
-    return True, "xnuloader/loader.c PA3Q preprocessor & compiled guards (PAYLOAD_BASE=0, log_partition=NULL, gic_dist=0, block_is_darwin) verified"
+    return True, "xnuloader/loader.c PA3Q preprocessor & compiled guards (PAYLOAD_BASE=0, log_partition=NULL, both gic_dist=0 return 0, block_is_darwin) verified"
 
 
 def t5_03_darwin_write_live_pa3q_check_adb_device_refusal(ctx: RunContext) -> tuple[bool, str]:
@@ -368,8 +417,23 @@ def t5_05_common_build_pa3q_refuses_prebuilt_fallbacks(ctx: RunContext) -> tuple
         env_l["LLD_LINK"] = "/nonexistent/lld-link"
         env_l["SKIP"] = "kernel images boot"
         rl = run_cmd(["/bin/bash", str(ws.path / "common/build.sh"), "pa3q"], cwd=ws.path, env=env_l)
-        if rl.returncode != 1 or "using prebuilt/loader.efi" in rl.combined or "pa3q" not in rl.combined:
-            return False, f"common/build.sh pa3q did not refuse prebuilt/loader.efi in loader step (rc={rl.returncode}): {rl.combined}"
+        if (
+            rl.returncode != 1
+            or "using prebuilt/loader.efi" in rl.combined
+            or "needs a loader built for it" not in rl.combined
+            or (ws.path / "xnuloader/loader.efi").exists()
+        ):
+            return False, f"common/build.sh pa3q did not refuse prebuilt/loader.efi in loader step (rc={rl.returncode}, efi_exists={(ws.path / 'xnuloader/loader.efi').exists()}): {rl.combined}"
+
+        # 2b. Loader step with normal PATH (clang present) + explicit invalid LLD_LINK must fail fast
+        env_bad_lld = os.environ.copy()
+        for k in ("DEVICE", "XL_DEVICE", "UEFI_TARGET", "LOADER_TARGET", "PAYLOAD_BASE"):
+            env_bad_lld.pop(k, None)
+        env_bad_lld["LLD_LINK"] = "/nonexistent/lld-link"
+        env_bad_lld["SKIP"] = "kernel images boot"
+        rl_bad = run_cmd(["bash", str(ws.path / "common/build.sh"), "pa3q"], cwd=ws.path, env=env_bad_lld)
+        if rl_bad.returncode != 1 or (ws.path / "xnuloader/loader.efi").exists() or "using prebuilt/loader.efi" in rl_bad.combined:
+            return False, f"common/build.sh pa3q did not fail fast on LLD_LINK=/nonexistent/lld-link (rc={rl_bad.returncode}): {rl_bad.combined}"
 
         # 3. Boot step without xnuloader/loader.efi must refuse prebuilt/loader.efi fallback
         env_b = os.environ.copy()
@@ -571,6 +635,185 @@ def t5_10_live_elf_probe_vs_shell_probe_parity_and_clean_tmp(ctx: RunContext) ->
     return True, "freestanding ELF probe and --shell-probe match on live SM-S938B with zero /data/local/tmp residue"
 
 
+def t5_11_mkxnuimg_rejects_zero_negative_addrs_and_empty_device(ctx: RunContext) -> tuple[bool, str]:
+    """Verify mkxnuimg.py rejects PAYLOAD_BASE/FD_BASE/FD_SIZE <= 0 and explicit --device ''."""
+    with IsolatedWorkspace(ctx.repo_root, prefix="e2e_t5_mkaddr_") as ws:
+        _pre, fd, dtb = _prepare_mkxnuimg_ws(ws, 0x300000)
+
+        addr_cases = [
+            ("PAYLOAD_BASE=0", {"PAYLOAD_BASE": "0"}),
+            ("PAYLOAD_BASE=0x0", {"PAYLOAD_BASE": "0x0"}),
+            ("PAYLOAD_BASE=-1", {"PAYLOAD_BASE": "-1"}),
+            ("FD_BASE=0", {"FD_BASE": "0"}),
+            ("FD_BASE=-1", {"FD_BASE": "-1"}),
+            ("FD_SIZE=0", {"FD_SIZE": "0"}),
+            ("FD_SIZE=-0x1000", {"FD_SIZE": "-0x1000"}),
+        ]
+        for idx, (label, override) in enumerate(addr_cases):
+            out_img = ws.path / f"bad_addr_{idx}.img"
+            env = os.environ.copy()
+            for k in ("DEVICE", "XL_DEVICE", "UEFI_TARGET", "KIND"):
+                env.pop(k, None)
+            env.update(
+                {
+                    "UEFI_TARGET": "pa3q",
+                    "UEFI_FD": str(fd),
+                    "DTB": str(dtb),
+                    "FD_BASE": "0xA0000000",
+                    "FD_SIZE": "0x300000",
+                    "PAYLOAD_BASE": "0xB0000000",
+                }
+            )
+            env.update(override)
+            res = run_cmd(
+                ["python3", "-B", str(ws.path / "mkxnuimg.py"), "--device", "pa3q", "-o", str(out_img)],
+                cwd=ws.path,
+                env=env,
+            )
+            if res.returncode == 0 or out_img.exists():
+                return False, f"mkxnuimg.py accepted invalid address ({label}): rc={res.returncode}"
+            if "must be > 0" not in res.combined:
+                return False, f"mkxnuimg.py invalid address ({label}) lacked diagnostic: {res.combined}"
+
+        # Explicit --device "" / "   " must fail rather than falling back to redwood
+        dev_cases = [
+            ("", {}, "empty --device '' with unset UEFI_TARGET"),
+            ("   ", {}, "whitespace --device '   ' with unset UEFI_TARGET"),
+            ("", {"UEFI_TARGET": "pa3q", "UEFI_FD": str(fd), "DTB": str(dtb), "FD_BASE": "0xA0000000", "FD_SIZE": "0x300000", "PAYLOAD_BASE": "0xB0000000"}, "empty --device '' with UEFI_TARGET=pa3q"),
+        ]
+        for idx, (dev_arg, extra_env, label) in enumerate(dev_cases):
+            out_img = ws.path / f"bad_dev_{idx}.img"
+            env = os.environ.copy()
+            for k in ("DEVICE", "XL_DEVICE", "UEFI_TARGET", "KIND", "FD_BASE", "FD_SIZE", "PAYLOAD_BASE", "UEFI_FD", "DTB"):
+                env.pop(k, None)
+            env.update(extra_env)
+            res = run_cmd(
+                ["python3", "-B", str(ws.path / "mkxnuimg.py"), "--device", dev_arg, "-o", str(out_img)],
+                cwd=ws.path,
+                env=env,
+            )
+            if res.returncode == 0 or out_img.exists():
+                return False, f"mkxnuimg.py accepted {label}: rc={res.returncode}"
+            if "--device must not be empty" not in res.combined:
+                return False, f"mkxnuimg.py {label} lacked diagnostic: {res.combined}"
+
+        # Positive control: valid pa3q inputs succeed
+        ok_img = ws.path / "ok_pa3q.img"
+        ok_env = os.environ.copy()
+        for k in ("DEVICE", "XL_DEVICE", "KIND"):
+            ok_env.pop(k, None)
+        ok_env.update(
+            {
+                "UEFI_TARGET": "pa3q",
+                "UEFI_FD": str(fd),
+                "DTB": str(dtb),
+                "FD_BASE": "0xA0000000",
+                "FD_SIZE": "0x300000",
+                "PAYLOAD_BASE": "0xB0000000",
+            }
+        )
+        ok_res = run_cmd(
+            ["python3", "-B", str(ws.path / "mkxnuimg.py"), "--device", "pa3q", "-o", str(ok_img)],
+            cwd=ws.path,
+            env=ok_env,
+        )
+        if ok_res.returncode != 0 or not ok_img.is_file() or ok_img.read_bytes()[:8] != b"ANDROID!":
+            return False, f"mkxnuimg.py positive control failed: {ok_res.combined}"
+    return True, "mkxnuimg.py rejects zero/negative FD_BASE/FD_SIZE/PAYLOAD_BASE and explicit empty --device ''"
+
+
+def t5_12_xl_multi_device_adb_resolution_adversarial(ctx: RunContext) -> tuple[bool, str]:
+    """Verify xl resolves -s <serial> across multi-device ADB without bare adb failures."""
+    with IsolatedWorkspace(ctx.repo_root, prefix="e2e_t5_xlmulti_") as ws:
+        ws.copy_tree(["xl", "common"])
+        stub_dir = ws.path / "stub_bin"
+        stub_dir.mkdir()
+        (stub_dir / "adb").write_text(STUB_MULTI_ADB, encoding="utf-8")
+        (stub_dir / "adb").chmod(0o755)
+        (stub_dir / "fastboot").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (stub_dir / "fastboot").chmod(0o755)
+
+        env = os.environ.copy()
+        for k in ("ANDROID_SERIAL", "DEVICE", "KIND"):
+            env.pop(k, None)
+        env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+        env["XL_DEVICE"] = "pa3q"
+
+        # 1. Multi-device pa3q present -> state == 'android' and enter includes ro.boot.flash.locked=1
+        e_pa3q = {**env, "MOCK_ADB_MODE": "multi_pa3q"}
+        r_state = run_cmd(["bash", str(ws.path / "xl"), "state"], cwd=ws.path, env=e_pa3q, timeout=15)
+        if r_state.returncode != 0 or r_state.stdout.strip() != "android":
+            return False, f"xl state failed in multi_pa3q (rc={r_state.returncode}): {r_state.combined!r}"
+        r_enter = run_cmd(["bash", str(ws.path / "xl"), "enter"], cwd=ws.path, env=e_pa3q, timeout=15)
+        if r_enter.returncode == 0 or "BOOT_VIA=odin" not in r_enter.combined or "ro.boot.flash.locked=1" not in r_enter.combined:
+            return False, f"xl enter multi_pa3q missing Odin or ro.boot.flash.locked=1 (rc={r_enter.returncode}): {r_enter.combined!r}"
+
+        # 2. Multi-device without pa3q -> state == 'absent' and enter refuses without flash.locked
+        e_nopa3q = {**env, "MOCK_ADB_MODE": "multi_nopa3q"}
+        r_abs = run_cmd(["bash", str(ws.path / "xl"), "state"], cwd=ws.path, env=e_nopa3q, timeout=15)
+        if r_abs.returncode != 0 or r_abs.stdout.strip() != "absent":
+            return False, f"xl state failed in multi_nopa3q (rc={r_abs.returncode}): {r_abs.combined!r}"
+        r_enter_abs = run_cmd(["bash", str(ws.path / "xl"), "enter"], cwd=ws.path, env=e_nopa3q, timeout=15)
+        if r_enter_abs.returncode == 0 or "BOOT_VIA=odin" not in r_enter_abs.combined or "ro.boot.flash.locked=" in r_enter_abs.combined:
+            return False, f"xl enter multi_nopa3q unexpected (rc={r_enter_abs.returncode}): {r_enter_abs.combined!r}"
+    return True, "xl resolves -s <serial> under multi-device ADB for state ('android'/'absent') and enter (ro.boot.flash.locked=1)"
+
+
+def t5_13_fail_fast_ld_lld_lld_link_and_android_out_isolation(ctx: RunContext) -> tuple[bool, str]:
+    """Verify explicit invalid LD_LLD/LLD_LINK fail fast across tools/android, xnuloader, and common/setup.sh."""
+    with IsolatedWorkspace(ctx.repo_root, prefix="e2e_t5_lldfail_") as ws:
+        ws.copy_tree(["tools/android", "xnuloader", "common"])
+        (ws.path / "tools/android/f2fs-resize").unlink(missing_ok=True)
+        (ws.path / "xnuloader/loader.efi").unlink(missing_ok=True)
+        (ws.path / "xnuloader/loader.obj").unlink(missing_ok=True)
+        (ws.path / "userland").mkdir(parents=True, exist_ok=True)
+        (ws.path / "userland/build.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        for gcmd in (
+            ["git", "init"],
+            ["git", "config", "user.name", "E2E Test"],
+            ["git", "config", "user.email", "e2e@example.invalid"],
+            ["git", "add", "common", "userland/build.sh"],
+            ["git", "commit", "-m", "init"],
+        ):
+            gr = run_cmd(gcmd, cwd=ws.path, timeout=15)
+            if gr.returncode != 0:
+                return False, f"git init in IsolatedWorkspace failed: {gr.combined}"
+
+        # 1. tools/android/build.sh with invalid LD_LLD fails fast and writes nothing
+        iso_out = ws.path / "iso_out/f2fs-resize"
+        env_bad_ld = os.environ.copy()
+        env_bad_ld["LD_LLD"] = "/nonexistent/ld.lld"
+        r_ld = run_cmd(["bash", str(ws.path / "tools/android/build.sh"), "-o", str(iso_out)], cwd=ws.path, env=env_bad_ld, timeout=20)
+        if r_ld.returncode == 0 or "explicit LD_LLD=" not in r_ld.combined or iso_out.exists() or (ws.path / "tools/android/f2fs-resize").exists():
+            return False, f"tools/android/build.sh did not fail fast on invalid LD_LLD (rc={r_ld.returncode}): {r_ld.combined}"
+
+        # 2. tools/android/build.sh -o <isolated_path> builds static ARM64 ELF without polluting tools/android/
+        env_ok_ld = os.environ.copy()
+        env_ok_ld.pop("LD_LLD", None)
+        env_ok_ld.pop("OUT", None)
+        r_ok_ld = run_cmd(["bash", str(ws.path / "tools/android/build.sh"), "-o", str(iso_out)], cwd=ws.path, env=env_ok_ld, timeout=20)
+        if r_ok_ld.returncode != 0 or not iso_out.is_file() or (ws.path / "tools/android/f2fs-resize").exists():
+            return False, f"tools/android/build.sh -o failed or polluted default path (rc={r_ok_ld.returncode}): {r_ok_ld.combined}"
+        ok_elf, elf_msg = verify_aarch64_elf(iso_out, expect_static=True)
+        if not ok_elf:
+            return False, f"tools/android/build.sh -o invalid ELF: {elf_msg}"
+
+        # 3. xnuloader/build.sh with invalid LLD_LINK fails fast and never falls back to Homebrew
+        env_bad_link = os.environ.copy()
+        env_bad_link["LLD_LINK"] = "/nonexistent/lld-link"
+        env_bad_link["LOADER_TARGET"] = "PA3Q"
+        r_xnu = run_cmd(["bash", str(ws.path / "xnuloader/build.sh")], cwd=ws.path / "xnuloader", env=env_bad_link, timeout=20)
+        if r_xnu.returncode == 0 or "explicit LLD_LINK=" not in r_xnu.combined or (ws.path / "xnuloader/loader.efi").exists():
+            return False, f"xnuloader/build.sh did not fail fast on invalid LLD_LINK (rc={r_xnu.returncode}): {r_xnu.combined}"
+
+        # 4. common/setup.sh with invalid LLD_LINK reports lld-link missing (never falls back to Homebrew)
+        r_setup = run_cmd(["bash", str(ws.path / "common/setup.sh")], cwd=ws.path, env=env_bad_link, timeout=20)
+        if r_setup.returncode != 0 or not re.search(r"^\s*lld-link\s+missing\b", r_setup.stdout, re.M) or "/opt/homebrew" in r_setup.stdout:
+            return False, f"common/setup.sh did not reject invalid LLD_LINK cleanly (rc={r_setup.returncode}): {r_setup.combined}"
+
+    return True, "explicit invalid LD_LLD/LLD_LINK fail fast across tools/android/build.sh, xnuloader/build.sh, and common/setup.sh; -o isolates output"
+
+
 TESTS: list[TestCase] = [
     TestCase("T5_01", 5, "F6", "mkxnuimg.py symmetrically rejects --device/DEVICE/XL_DEVICE vs UEFI_TARGET conflicts", t5_01_mkxnuimg_symmetric_device_uefi_target_conflict),
     TestCase("T5_02", 5, "F4", "xnuloader/loader.c PA3Q preprocessor & compiled C refusal guards", t5_02_xnuloader_pa3q_preprocessor_and_c_guards),
@@ -582,4 +825,7 @@ TESTS: list[TestCase] = [
     TestCase("T5_08", 5, "F8+F7", "tools/apfs/build-tool.sh compiles apfs-tool cleanly into isolated path", t5_08_apfs_build_tool_host_compile_and_exec),
     TestCase("T5_09", 5, "F5", "ConfigurationMapLib.c enforces PA3Q_CONFIGMAP_VERIFIED and returns 8-core entries", t5_09_configurationmaplib_guard_and_verified_compile),
     TestCase("T5_10", 5, "F2+F1", "live ELF pa3q-probe vs --shell-probe parity & zero /data/local/tmp residue", t5_10_live_elf_probe_vs_shell_probe_parity_and_clean_tmp),
+    TestCase("T5_11", 5, "F6", "mkxnuimg.py rejects zero/negative FD_BASE/FD_SIZE/PAYLOAD_BASE & empty --device", t5_11_mkxnuimg_rejects_zero_negative_addrs_and_empty_device),
+    TestCase("T5_12", 5, "F6", "xl resolves -s <serial> across multi-device ADB for state & enter", t5_12_xl_multi_device_adb_resolution_adversarial),
+    TestCase("T5_13", 5, "F2+F3+F4", "fail-fast explicit invalid LD_LLD/LLD_LINK & tools/android/build.sh -o isolation", t5_13_fail_fast_ld_lld_lld_link_and_android_out_isolation),
 ]
