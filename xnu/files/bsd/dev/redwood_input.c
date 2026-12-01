@@ -230,6 +230,10 @@ redwood_platform_exact(const char *name)
  * The Galaxy S20 Ultra (z3q, SM-G988N) is the y2q's twin as far as these drivers go (the same SM8250, the same
  * peripheral addresses, sec_ts, MAX77705, the same framebuffer window; checked against both device trees), so
  * "is it a y2q" is also true on a z3q. A driver that must tell them apart asks redwood_platform_exact.
+ *
+ * The Galaxy S25 Ultra (pa3q, SM-S938B, Snapdragon 8 Elite / SM8750) is distinct from both "y2q"/"z3q" (SM8250)
+ * and "redwood" (SM7325): redwood_platform_exact("pa3q") matches only "pa3q", and redwood_platform_is("y2q")
+ * / redwood_platform_is("redwood") both return false on "pa3q".
  */
 bool
 redwood_platform_is(const char *name)

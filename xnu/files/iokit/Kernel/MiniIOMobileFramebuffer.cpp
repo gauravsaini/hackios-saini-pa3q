@@ -960,7 +960,9 @@ panelTearCheck(uint32_t teHz, uint32_t height)
 
 /*
  * Find the pipe that shows the framebuffer and get the second buffer ready. Two buffers only on
- * the y2q, its controller running, a pipe fetching the framebuffer whose rows are the framebuffer's.
+ * the y2q (and z3q), its controller running, a pipe fetching the framebuffer whose rows are the framebuffer's.
+ * On pa3q (SM8750, 1440x3120, stride 5760), panelInit() skips MDSS/DISPCC/TLMM hardware probing and
+ * operates safely in single-buffer mode via vinfo.v_baseaddr until SM8750 DPU/splash regions are verified.
  */
 static void
 panelInit(uint32_t rowBytes, uint32_t width, uint32_t height, uint32_t displayWidth, uint32_t displayHeight)
@@ -1136,6 +1138,11 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (vinfo.v_baseaddr == 0 || vinfo.v_width == 0 || vinfo.v_height == 0 || vinfo.v_depth != 32) {
 		IOLog("MiniIOMobileFramebuffer: no usable boot framebuffer (%ux%u, depth %u)\n", vinfo.v_width, vinfo.v_height,
 		    vinfo.v_depth);
+		return false;
+	}
+	if (vinfo.v_rowbytes < (uint64_t) vinfo.v_width * 4 || vinfo.v_rowbytes > UINT32_MAX) {
+		IOLog("MiniIOMobileFramebuffer: invalid stride %llu for width %lu\n",
+		    (unsigned long long) vinfo.v_rowbytes, (unsigned long) vinfo.v_width);
 		return false;
 	}
 	fLock = IOLockAlloc();

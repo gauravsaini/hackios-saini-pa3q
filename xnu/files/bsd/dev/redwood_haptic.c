@@ -979,6 +979,9 @@ redwood_haptic_init(void)
 {
 	thread_t thread;
 
+	if (!redwood_platform_is("redwood")) {
+		return;
+	}
 	if (!PE_parse_boot_argn("haptic", &level, sizeof(level)) || level == 0) {
 		return;
 	}

@@ -59,6 +59,7 @@
 #include <sys/errno.h>
 #include <sys/param.h>
 #include <sys/proc.h>
+#include <sys/redwood_input.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include <vm/vm_kern.h>
@@ -1138,6 +1139,10 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	vm_offset_t area;
 
 	if (!hc_whitelist_selftest()) {
+		return false;
+	}
+	if (!redwood_platform_is("redwood") && !redwood_platform_is("y2q")) {
+		hc_say("ufs: native: disabled on unverified platform\n");
 		return false;
 	}
 	hc_loader = *loader;

@@ -348,6 +348,9 @@ redwood_lx_net_early(void)
 {
 	uint8_t address[6];
 
+	if (redwood_platform_exact("pa3q")) {
+		return;
+	}
 	if (redwood_wifi_radio_address(address)) {
 		lx_os_net_attach(address);
 	}
@@ -639,17 +642,26 @@ lx_is_brcm(void)
 int
 redwood_lx_start(void)
 {
+	if (redwood_platform_exact("pa3q")) {
+		return ENXIO;
+	}
 	return lx_is_brcm() ? lx_brcm_start() : lx_start();
 }
 
 void
 redwood_lx_stop(void)
 {
+	if (redwood_platform_exact("pa3q")) {
+		return;
+	}
 	lx_is_brcm() ? lx_brcm_stop() : lx_stop();
 }
 
 int
 redwood_lx_prepare(void)
 {
+	if (redwood_platform_exact("pa3q")) {
+		return ENXIO;
+	}
 	return lx_is_brcm() ? lx_brcm_prepare() : lx_prepare();
 }

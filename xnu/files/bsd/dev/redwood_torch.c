@@ -728,6 +728,9 @@ redwood_torch_init(void)
 {
 	thread_t thread;
 
+	if (!redwood_platform_is("redwood")) {
+		return;
+	}
 	if (!PE_parse_boot_argn("torch", &level, sizeof(level)) || level == 0) {
 		return;
 	}

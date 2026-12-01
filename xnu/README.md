@@ -95,4 +95,12 @@ Besides the hooks for all of this, the patch fixes what stops the open XNU from 
 Apple: makefiles for Linux, the `BCM2837` configuration (taken as the base), bugs in abandoned code (mockfs,
 the non-PPL pmap, percpu on a single processor) and so on.
 
+## Target `pa3q` (Samsung Galaxy S25 Ultra, SM8750 / Snapdragon 8 Elite)
+
+`pa3q` (`SM-S938B`) shares the generic `MACHINE_CONFIGS=BCM2837` early-boot path (4K pages, `CNTFRQ_EL0` 19.2 MHz, GICv3, PSCI SMP, `1440x3120` single-buffer `MiniIOMobileFramebuffer`) and identifies itself via `/arm-io/device_type = "pa3q"` (`redwood_platform_exact("pa3q")`):
+
+- **CPU topology (`6+2` Oryon)**: `pa3q` has 6 efficiency cores (`cpu0..5`, `small-core=1`) and 2 prime cores (`cpu6..7`). Because XNU enforces a 1:1 `processor_primary`/`processor_secondary` pairing (`ml_choose_slow_core_partners()`), at most 2 slow cores are paired and the remaining 4 are logged as unpaired (`partner = -1`). `BOOTSTRAP_TABLE_SIZE` is `ARM_PGBYTES * 32` for >8 GB DRAM headroom, and `start.s` / `gic_send_sgi()` preserve `Aff2:Aff1:Aff0` (`0xFFFFFF`).
+- **Peripheral & UFS safety gating**: All SM7325 (`redwood`) and SM8250 (`y2q`/`z3q`) MMIO/SPMI/DSP/Wi-Fi drivers (`redwood_buttons.c`, `redwood_cpufreq.c`, `redwood_wifi.c`, `redwood_adsp.c`, `redwood_lx.c`, `redwood_torch.c`, `redwood_speaker.c`, `redwood_haptic.c`, `redwood_camera.c`, `redwood_sound.c`, `redwood_mic.c`, `redwood_sec_ts.c`, `redwood_goodix.c`, `redwood_max77705.c`, `redwood_pcie.c`, `redwood_adreno.c`) are explicitly gated off on `pa3q`, and `redwood_ufs.c` / `redwood_ufshc.c` refuse `z3q`/`y2q` `darwin` LBAs (`ufs_write=1`) and native UFSHCI probing (`ufs_native=`) on `pa3q`.
+- **Missing external inputs boundary**: Full XNU kernel compilation requires external inputs not present in git: `xnu-src/xnu-8796.121.2` (`xnu/apply.sh`), `$THEOS/sdks/iPhoneOS16.5.sdk` + `$THEOS/toolchain/linux/iphone/bin/ld`, and `xnu-deps` stage 1/2 artifacts (`sdk/iPhoneOS16.5.xnu.sdk`, `libfirehose_kernel.a`, `libpthread_kext.a`, `host/bin/ld64`, `host/bin/migcom`). Run `./xnu-build.sh --check` to verify these prerequisites. Furthermore, on locked `SM-S938B` devices, `pa3q.dtb` (`/sys/firmware/fdt`) is unreadable until bootloader unlock, leaving exact SM8750 GIC/FB/MPIDR physical constants provisional.
+
 License: a derivative work of XNU, APSL 2.0.

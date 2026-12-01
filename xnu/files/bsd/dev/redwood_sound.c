@@ -79,6 +79,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <sys/redwood_audio.h>
+#include <sys/redwood_input.h>
 #include <vm/vm_kern.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -1476,6 +1477,9 @@ redwood_sound_dsp_up(void)
 {
 	thread_t thread;
 
+	if (!redwood_platform_is("redwood")) {
+		return;
+	}
 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
 		return;
 	}

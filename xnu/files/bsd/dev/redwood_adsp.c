@@ -3224,8 +3224,9 @@ redwood_adsp_init(void)
 	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {
 		return;
 	}
-	if (pe_arm_get_soc_base_phys() != REDWOOD_SOC_BASE) {
-		printf("adsp: adsp=1 and adsp_step=N are for the phone's audio DSP, and this is not the phone\n");
+	if ((!redwood_platform_is("redwood") && !redwood_platform_is("y2q")) ||
+	    pe_arm_get_soc_base_phys() != REDWOOD_SOC_BASE) {
+		printf("adsp: adsp=1 and adsp_step=N are not supported on this platform\n");
 		return;
 	}
 	if (redwood_platform_is("y2q")) {

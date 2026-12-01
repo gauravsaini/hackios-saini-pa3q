@@ -2134,10 +2134,10 @@ index df672c65b144..d7e1da7c5db2 100644
 +/*
 + * With 4K pages every GB of DRAM costs one L2 page in each of the two
 + * bootstrap mappings (start.s maps all of memSize). Apple sized this for a
-+ * 2 GB device (8 pages); 20 pages cover 8 GB, enough for a boot image of
-+ * several GB next to the kernel.
++ * 2 GB device (8 pages); 32 pages cover 14-16 GB (headroom for 12 GB devices
++ * like pa3q) and remain backward-compatible with <=8 GB targets.
 + */
-+#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 20)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 32)
  #endif /* defined(ARM_LARGE_MEMORY) */
  
  typedef uint64_t tt_entry_t; /* translation table entry type */
@@ -2210,7 +2210,7 @@ index e76e7e70ab9c..36b5e87a432a 100644
  	while (1) {
  		;
  	}
-@@ -932,6 +943,99 @@ ml_read_chip_revision(unsigned int *rev __unused)
+@@ -932,6 +943,101 @@ ml_read_chip_revision(unsigned int *rev __unused)
  #endif
  }
  
@@ -2260,6 +2260,8 @@ index e76e7e70ab9c..36b5e87a432a 100644
 +		if (partner >= 0) {
 +			taken[partner] = true;
 +			ml_slow_core_partner[i] = partner;
++		} else {
++			printf("topology: slow cpu %d left unpaired (no free fast partner)\n", i);
 +		}
 +	}
 +}
@@ -2310,7 +2312,7 @@ index e76e7e70ab9c..36b5e87a432a 100644
  void
  ml_parse_cpu_topology(void)
  {
-@@ -945,6 +1049,7 @@ ml_parse_cpu_topology(void)
+@@ -945,6 +1051,7 @@ ml_parse_cpu_topology(void)
  	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
  	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
  	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
@@ -2318,7 +2320,7 @@ index e76e7e70ab9c..36b5e87a432a 100644
  
  	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
  	// so that we trigger a panic later in the boot process, once serial is enabled.
-@@ -1005,6 +1110,20 @@ ml_parse_cpu_topology(void)
+@@ -1005,6 +1112,20 @@ ml_parse_cpu_topology(void)
  		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
  
  		cpu->l2_access_penalty = (uint32_t)ml_readprop(child, "l2-access-penalty", 0);
@@ -2339,7 +2341,7 @@ index e76e7e70ab9c..36b5e87a432a 100644
  		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
  		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
  		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
-@@ -1107,6 +1226,7 @@ ml_parse_cpu_topology(void)
+@@ -1107,6 +1228,7 @@ ml_parse_cpu_topology(void)
  	cluster_offsets[0] = 0;
  #endif
  	assert(topology_info.boot_cpu != NULL);
@@ -2347,7 +2349,7 @@ index e76e7e70ab9c..36b5e87a432a 100644
  	ml_read_chip_revision(&topology_info.chip_revision);
  
  	/*
-@@ -1427,17 +1547,15 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+@@ -1427,17 +1549,15 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
  	processor_t processor = PERCPU_GET_RELATIVE(processor, cpu_data, this_cpu_datap);
  	if (!is_boot_cpu) {
  		processor_init(processor, this_cpu_datap->cpu_number, pset);
@@ -2373,7 +2375,7 @@ index e76e7e70ab9c..36b5e87a432a 100644
  
  	*processor_out = processor;
  	*ipi_handler_out = cpu_signal_handler;
-@@ -2237,8 +2355,16 @@ _enable_virtual_timer(void)
+@@ -2237,8 +2357,16 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64("CNTV_CTL_EL0", cntvctl);
@@ -2436,9 +2438,10 @@ index e5336e5a1cce..a54e35035cde 100644
  	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
 -#if HAS_CLUSTER
 +#if HAS_CLUSTER || defined(GENERIC_PSCI_SMP)
-+	// (generic boards: some number their cores in Affinity1 and leave Affinity0 at zero;
-+	// a cpu data's phys id is both fields, as the device tree's "reg" has them)
- 	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
++	// (generic boards: some number their cores in Affinity1/Affinity2 and leave Affinity0 at zero;
++	// a cpu data's phys id includes Aff2:Aff1:Aff0, as the device tree's "reg" has them; identical when Aff2=0)
+-	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
++	and		x0, x15, #0xFFFFFF					// CPU/cluster ID across Affinity0..2
  #else
  	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
 @@ -233,40 +257,175 @@ LEXT(_start)

@@ -171,23 +171,20 @@ static struct keys {
 	{ "redwood", "the PMK8350's power-on block", 0x013, 0x09, 0x09, 0x80, 0x40, "GPIO6 of the PM7325", 0x18d },
 	/* Galaxy S20+ 5G: PM8150 (slave 0) power-on@800, pon-type 0 and 1; volume up is GPIO3 of the PM8150L (slave 4) */
 	{ "y2q", "the PM8150's power-on block", 0x008, 0x04, 0x05, 0x01, 0x02, "GPIO3 of the PM8150L", 0x4c2 },
-}, *keys = &keys_table[0];
+}, *keys = NULL;
 
-static void
+static bool
 keys_choose(void)
 {
-	DTEntry entry;
-	void const *type;
-	unsigned int size;
-
-	if (SecureDTLookupEntry(NULL, "/arm-io", &entry) != kSuccess ||
-	    SecureDTGetProperty(entry, "device_type", &type, &size) != kSuccess) {
-		return;
-	}
+	keys = NULL;
 	for (unsigned i = 0; i < sizeof(keys_table) / sizeof(keys_table[0]); i++) {
-		if (strncmp(type, keys_table[i].platform, size) == 0) {
+		if (redwood_platform_is(keys_table[i].platform)) {
 			keys = &keys_table[i];
+			break;
 		}
+	}
+	if (keys == NULL) {
+		return false;
 	}
 	pon.name = keys->pon_name;
 	pon.id = keys->pon_id;
@@ -195,6 +192,7 @@ keys_choose(void)
 	pin.id = keys->pin_id;
 	printf("buttons: keys of %s: %s (slave %u, peripheral %#x), %s (slave %u, peripheral %#x)\n", keys->platform, pon.name,
 	    pon.id >> 8, pon.id & 0xff, pin.name, pin.id >> 8, pin.id & 0xff);
+	return true;
 }
 
 /* How the reads have gone: said once a minute. */
@@ -499,7 +497,10 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	uint32_t steps = (uint32_t)(uintptr_t)parameter, version, channels;
 	bool pon_known, pin_known;
 
-	keys_choose();
+	if (!keys_choose()) {
+		printf("buttons: unsupported platform (not touching SPMI arbiter)\n");
+		goto out;
+	}
 	printf("buttons: step 1: map the PMIC arbiter (%#lx, %#lx, %#lx) and read its version\n", ARB_CORE_PHYS, ARB_CNFG_PHYS,
 	    ARB_OBSERVER_PHYS);
 	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
@@ -594,6 +595,9 @@ redwood_buttons_init(void)
 		enabled = PE_parse_boot_argn("touchscreen", &touch_screen, sizeof(touch_screen)) && touch_screen != 0;
 	}
 	if (!enabled) {
+		return;
+	}
+	if (!redwood_platform_is("redwood") && !redwood_platform_is("y2q")) {
 		return;
 	}
 	PE_parse_boot_argn("buttons_steps", &steps, sizeof(steps));

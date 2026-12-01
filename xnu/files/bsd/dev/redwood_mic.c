@@ -1816,6 +1816,9 @@ redwood_mic_dsp_up(void)
 {
 	thread_t thread;
 
+	if (!redwood_platform_is("redwood")) {
+		return;
+	}
 	if (!PE_parse_boot_argn("mic", &level, sizeof(level)) || level == 0) {
 		return;
 	}

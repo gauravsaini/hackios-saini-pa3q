@@ -85,7 +85,12 @@ static uint64_t ufs_darwin_first, ufs_darwin_blocks;
 static void
 ufs_darwin_place(void)
 {
-	if (redwood_platform_is("redwood")) {
+	ufs_darwin_first = 0;
+	ufs_darwin_blocks = 0;
+	if (redwood_platform_exact("pa3q")) {
+		/* Locked SM-S938B (SM8750): no carved darwin partition; never fall back to z3q/y2q/redwood LBAs. */
+		return;
+	} else if (redwood_platform_is("redwood")) {
 		ufs_darwin_first = 25374720ULL;
 		ufs_darwin_blocks = 5242875ULL;
 	} else if (redwood_platform_exact("z3q")) {
@@ -1518,48 +1523,52 @@ redwood_ufs_init(void)
 	check = 0;
 	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
 		ufs_darwin_place();
-		uint32_t offered = ufs_page->write_part_plus_one;
-
-		if (offered == 0 || offered > ufs_parts || ufs_page->write_first != UFS_WRITE_FIRST) {
-			printf("ufs: the loader offers no partition to write into (ufs_write=1 on its command "
-			    "line too, and a loader that knows about writes)\n");
-		}
-		for (uint32_t i = 0; offered != 0 && i < ufs_parts; i++) {
-			const char *why = NULL;
-
-			if (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) != 0) {
-				continue;
-			}
-			if (i != offered - 1) {
-				why = "the loader offers another partition";
-			} else if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
-				why = "it is a whole logical unit, not the partition";
-			} else if (ufs_page->part[i].unit != 0) {
-				/* the first unit UEFI lists, which this kernel's own driver reads as LUN 0 and
-				 * has compared with the loader's reads; the device path this firmware gives
-				 * says no logical unit number at all, so part[].lun is 0xff for every unit */
-				why = "it is not on the first logical unit";
-			} else if (ufs_darwin_blocks == 0) {
-				why = "this phone has no darwin of the port's";
-			} else if (ufs_page->part[i].start_lba != ufs_darwin_first) {
-				why = "it does not begin where it did";
-			} else if (ufs_page->part[i].blocks != ufs_darwin_blocks) {
-				why = "it is not the size it was";
-			} else if (ufs_page->part[i].block_size != 4096) {
-				why = "its blocks are not 4096 bytes";
-			}
-			if (why != NULL) {
-				printf("ufs: darwin: no write will be asked for: %s\n", why);
-				continue;
-			}
-			ufs_write_part = (int)i;
-		}
-		if (ufs_write_part >= 0) {
-			printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
-			    "everything else of the storage is read only\n", UFS_WRITE_FIRST,
-			    (ufs_darwin_blocks - UFS_WRITE_FIRST) * 4096 >> 20);
+		if (redwood_platform_exact("pa3q")) {
+			printf("ufs: writes disabled on pa3q (no verified darwin partition)\n");
 		} else {
-			printf("ufs: nothing takes writes: darwin is not among the partitions\n");
+			uint32_t offered = ufs_page->write_part_plus_one;
+
+			if (offered == 0 || offered > ufs_parts || ufs_page->write_first != UFS_WRITE_FIRST) {
+				printf("ufs: the loader offers no partition to write into (ufs_write=1 on its command "
+				    "line too, and a loader that knows about writes)\n");
+			}
+			for (uint32_t i = 0; offered != 0 && i < ufs_parts; i++) {
+				const char *why = NULL;
+
+				if (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) != 0) {
+					continue;
+				}
+				if (i != offered - 1) {
+					why = "the loader offers another partition";
+				} else if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
+					why = "it is a whole logical unit, not the partition";
+				} else if (ufs_page->part[i].unit != 0) {
+					/* the first unit UEFI lists, which this kernel's own driver reads as LUN 0 and
+					 * has compared with the loader's reads; the device path this firmware gives
+					 * says no logical unit number at all, so part[].lun is 0xff for every unit */
+					why = "it is not on the first logical unit";
+				} else if (ufs_darwin_blocks == 0) {
+					why = "this phone has no darwin of the port's";
+				} else if (ufs_page->part[i].start_lba != ufs_darwin_first) {
+					why = "it does not begin where it did";
+				} else if (ufs_page->part[i].blocks != ufs_darwin_blocks) {
+					why = "it is not the size it was";
+				} else if (ufs_page->part[i].block_size != 4096) {
+					why = "its blocks are not 4096 bytes";
+				}
+				if (why != NULL) {
+					printf("ufs: darwin: no write will be asked for: %s\n", why);
+					continue;
+				}
+				ufs_write_part = (int)i;
+			}
+			if (ufs_write_part >= 0) {
+				printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
+				    "everything else of the storage is read only\n", UFS_WRITE_FIRST,
+				    (ufs_darwin_blocks - UFS_WRITE_FIRST) * 4096 >> 20);
+			} else {
+				printf("ufs: nothing takes writes: darwin is not among the partitions\n");
+			}
 		}
 	}
 
@@ -1571,51 +1580,55 @@ redwood_ufs_init(void)
 	check = 0;
 	memset(ufs_lun, 0xff, sizeof(ufs_lun));
 	if (PE_parse_boot_argn("ufs_native", &check, sizeof(check)) && check != 0) {
-		struct ufshc_loader offer = {
-			.hc_pa = ufs_page->native.hc_pa, .area_pa = ufs_page->native.area_pa,
-			.area_size = ufs_page->native.area_size, .ucd_offset = ufs_page->native.ucd_offset,
-			.ucd_size = ufs_page->native.ucd_size, .slots = ufs_page->native.slots,
-			.uefi_lo = ufs_page->native.uefi_utrlba, .uefi_hi = ufs_page->native.uefi_utrlbau,
-			.take_back = &ufs_page->loader_native.take_back, .list_in = &ufs_page->kernel_native.list_in,
-			.switched_in = (uint32_t *)&ufs_page->kernel_native.switched_in,
-			.switched_out = (uint32_t *)&ufs_page->kernel_native.switched_out,
-			.cnr_at_switch = &ufs_page->kernel_native.cnr_at_switch,
-		};
-		uint32_t mode = check, compare = 0;
+		if (!redwood_platform_is("redwood") && !redwood_platform_is("y2q")) {
+			printf("ufs: native UFS driver is disabled on this platform (unverified UFSHCI)\n");
+		} else {
+			struct ufshc_loader offer = {
+				.hc_pa = ufs_page->native.hc_pa, .area_pa = ufs_page->native.area_pa,
+				.area_size = ufs_page->native.area_size, .ucd_offset = ufs_page->native.ucd_offset,
+				.ucd_size = ufs_page->native.ucd_size, .slots = ufs_page->native.slots,
+				.uefi_lo = ufs_page->native.uefi_utrlba, .uefi_hi = ufs_page->native.uefi_utrlbau,
+				.take_back = &ufs_page->loader_native.take_back, .list_in = &ufs_page->kernel_native.list_in,
+				.switched_in = (uint32_t *)&ufs_page->kernel_native.switched_in,
+				.switched_out = (uint32_t *)&ufs_page->kernel_native.switched_out,
+				.cnr_at_switch = &ufs_page->kernel_native.cnr_at_switch,
+			};
+			uint32_t mode = check, compare = 0;
 
-		PE_parse_boot_argn("ufs_native_check", &compare, sizeof(compare));
-		if (!ufshc_probe(&offer, mode == 2)) {
-			if (mode != 2) {
+			PE_parse_boot_argn("ufs_native_check", &compare, sizeof(compare));
+			if (!ufshc_probe(&offer, mode == 2)) {
+				if (mode != 2) {
+					printf("ufs: this kernel's own UFS driver is not used: through the loader\n");
+				}
+			} else if (mode == 3) {
+				printf("ufs: native: dry run: this kernel's list in and out, no command\n");
+				if (ufs_native_in(false) == 0) {
+					IOSleep(1000);
+					ufs_native_out("dry run");
+					IOSleep(500);
+					ufs_native_in(false);
+					printf("ufs: native: dry run: the list stays in for the end of the run\n");
+				}
+			} else if (ufs_native_map(true)) {
+				ufs_native_mapped = true;
+				if (compare != 0) {
+					/* right here, in bsd_init's thread, and then back to the loader */
+					ufs_native_check();
+					redwood_ufs_report("after the check");
+					loader_return();
+				}
+				ufs_native_on = true;
+				compare = 0;
+				if (PE_parse_boot_argn("ufs_native_bench", &compare, sizeof(compare)) && compare != 0) {
+					ufs_native_bench();
+					redwood_ufs_report("after the bench");
+					loader_return();
+				}
+				printf("ufs: the partitions (LUN 0-%u) are read by this kernel's own UFS driver, its list in the "
+				    "controller (kern.redwood.ufs_native=0: through the loader)\n", ufs_native_luns - 1);
+			} else {
 				printf("ufs: this kernel's own UFS driver is not used: through the loader\n");
 			}
-		} else if (mode == 3) {
-			printf("ufs: native: dry run: this kernel's list in and out, no command\n");
-			if (ufs_native_in(false) == 0) {
-				IOSleep(1000);
-				ufs_native_out("dry run");
-				IOSleep(500);
-				ufs_native_in(false);
-				printf("ufs: native: dry run: the list stays in for the end of the run\n");
-			}
-		} else if (ufs_native_map(true)) {
-			ufs_native_mapped = true;
-			if (compare != 0) {
-				/* right here, in bsd_init's thread, and then back to the loader */
-				ufs_native_check();
-				redwood_ufs_report("after the check");
-				loader_return();
-			}
-			ufs_native_on = true;
-			compare = 0;
-			if (PE_parse_boot_argn("ufs_native_bench", &compare, sizeof(compare)) && compare != 0) {
-				ufs_native_bench();
-				redwood_ufs_report("after the bench");
-				loader_return();
-			}
-			printf("ufs: the partitions (LUN 0-%u) are read by this kernel's own UFS driver, its list in the "
-			    "controller (kern.redwood.ufs_native=0: through the loader)\n", ufs_native_luns - 1);
-		} else {
-			printf("ufs: this kernel's own UFS driver is not used: through the loader\n");
 		}
 	}
 

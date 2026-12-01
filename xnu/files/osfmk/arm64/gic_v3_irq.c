@@ -143,17 +143,18 @@ gic_mask(uint32_t intid)
 }
 
 /*
- * A software-generated interrupt for the processor with that MPIDR (its two
+ * A software-generated interrupt for the processor with that MPIDR (its three
  * low affinity fields, as in the device tree's "reg").
- * ICC_SGI1R_EL1: Aff1 in [23:16], the interrupt in [27:24], and in [15:0] a
- * bit for every Aff0 addressed -- which is why Aff0 has to be below 16.
+ * ICC_SGI1R_EL1: Aff2 in [39:32], the interrupt in [27:24], Aff1 in [23:16],
+ * and in [15:0] a bit for every Aff0 addressed -- which is why Aff0 has to be below 16.
  */
 static void
 gic_send_sgi(uint32_t phys_id, uint32_t sgi)
 {
-	uint64_t aff0 = phys_id & 0xff, aff1 = (phys_id >> 8) & 0xff;
+	uint64_t aff0 = phys_id & 0xff, aff1 = (phys_id >> 8) & 0xff, aff2 = (phys_id >> 16) & 0xff;
 
-	__builtin_arm_wsr64("ICC_SGI1R_EL1", ((uint64_t)sgi << 24) | (aff1 << 16) | (1ULL << (aff0 & 15)));
+	__builtin_arm_wsr64("ICC_SGI1R_EL1",
+	    (aff2 << 32) | ((uint64_t)sgi << 24) | (aff1 << 16) | (1ULL << (aff0 & 15)));
 	__builtin_arm_isb(ISB_SY);
 }
 
@@ -433,6 +434,11 @@ gic_v3_irq_cpu_init(void)
 		uint64_t const *reg = prop;
 		vm_offset_t soc_base = pe_arm_get_soc_base_phys();
 
+		if (soc_base == 0 || reg[1] == 0 || reg[3] == 0 ||
+		    soc_base + reg[0] == 0 || soc_base + reg[2] == 0 ||
+		    soc_base + reg[0] < soc_base || soc_base + reg[2] < soc_base) {
+			panic("gic: invalid /arm-io/gic reg (unverified platform GIC bases)");
+		}
 		simple_lock_init(&gic_spi_lock, 0);
 		gicd_base = ml_io_map(soc_base + reg[0], reg[1]);
 		gicr_base = ml_io_map(soc_base + reg[2], reg[3]);
