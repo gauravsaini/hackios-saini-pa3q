@@ -113,16 +113,18 @@ def f5_t1_02_pa3q_toml_parses_with_required_sections(ctx: RunContext) -> tuple[b
         return False, f"unexpected [boot_image_kernel].append_dtb: {data['boot_image_kernel']}"
     if data["boot_image"].get("header_version") not in (1, 2):
         return False, f"unexpected [boot_image].header_version: {data['boot_image']}"
+    active_lines = [ln.strip().lower() for ln in raw_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    for forbidden in ("0x9fc00000", "0x9fd00000", "0xf0000000"):
+        if any(forbidden in ln for ln in active_lines):
+            return False, f"pa3q.toml contains active SM8250/redwood assignment {forbidden}"
     if "uefi_fd" in data:
         base = data["uefi_fd"].get("base")
         size = data["uefi_fd"].get("size")
         if not isinstance(base, int) or not isinstance(size, int) or base <= 0 or size <= 0:
             return False, f"pa3q.toml [uefi_fd] invalid base/size: {data['uefi_fd']}"
+        if base in (0x9FC00000, 0x9FD00000, 0xF0000000):
+            return False, f"pa3q.toml [uefi_fd] uses forbidden SM8250/redwood base: {hex(base)}"
         return True, f"pa3q.toml parsed cleanly (uefi_fd base={hex(base)}, size={hex(size)})"
-    active_lines = [ln.strip().lower() for ln in raw_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    for forbidden in ("0x9fc00000", "0xf0000000"):
-        if any(forbidden in ln for ln in active_lines):
-            return False, f"pa3q.toml contains active SM8250 assignment {forbidden}"
     if "#[uefi_fd]" not in raw_text or "UNVERIFIED" not in raw_text or "uefiplat.cfg" not in raw_text:
         return False, "pa3q.toml omits [uefi_fd] without documented #[uefi_fd] / UNVERIFIED / uefiplat.cfg boundary"
     return True, "pa3q.toml parsed cleanly with active boot sections and explicit #[uefi_fd] UNVERIFIED boundary"
